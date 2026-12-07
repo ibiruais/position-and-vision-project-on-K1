@@ -1,0 +1,38 @@
+# Build outputs & CMake / IDE / Python caches
+sim/Firmware-Salvador/build*/
+sim/Firmware-Salvador/.lsp-build-path
+sim/Firmware-Salvador/.lsp-container
+**/__pycache__/
+*.py[cod]
+*.o
+*.lo
+*.obj
+
+# Untouched upstream repository clones (kept locally; see docs/patches/UPSTREAM.md)
+/deploy/
+/sim/htwk-gym/
+
+# Large upstream Orin binaries inside sim/Firmware-Salvador/deploy
+/sim/Firmware-Salvador/deploy/booster_vision/*.engine
+
+# Vision training datasets, working directories, runs, and exported weights
+/vision-train/data/
+/vision-train/work/
+/vision-train/runs/
+/vision-train/exports/
+*.pt
+*.pth
+*.onnx
+*.engine
+
+# Local toolchain archives & third-party source downloads
+/tools/
+*.zip
+*.tar.gz
+*.tgz
+
+# Runtime logs & probe/OS artifacts
+MUJOCO_LOG.TXT
+.write-probe
+.DS_Store
+*.log

@@ -1,0 +1,4221 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3daacb2..3efd63f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -5,8 +5,12 @@ set(ROBOT_SUBMODEL "" CACHE STRING "Robot submodel variant (optional)")
+ 
+ option(SIMULATION_MODE "enable simulation mode" OFF)
+ 
++# Detection backend. 'trt' is the original TensorRT path (Orin); 'ort' is the
++# ONNX Runtime CPU path used by the Booster Studio simulation.
++set(DETECTOR_BACKEND "trt" CACHE STRING "object detection backend: 'trt' or 'ort'")
++
+ if (${ROBOT_MODEL} STREQUAL "k1")
+-  set(CAMERA_MODEL "zed2" CACHE STRING "Camera model to use, options: 'zed2' or 'realsense'. Default is 'zed2'.")
++  set(CAMERA_MODEL "zed2" CACHE STRING "Camera model to use, options: 'zed2', 'realsense', 'booster_camera' or 'studio_sim'. Default is 'zed2'.")
+ #elseif (${ROBOT_MODEL} STREQUAL "k1")
+ #  set(CAMERA_MODEL "booster_camera" CACHE STRING "Camera model to use, options: 'zed2' or 'booster_camera'. Default is 'zed2'.")
+ else()
+@@ -37,8 +41,18 @@ elseif(CAMERA_MODEL STREQUAL "booster_camera")
+     add_compile_definitions(DEPTH_CAMERA_WIDTH=544)
+     add_compile_definitions(CAMERA_FOV_WIDTH=1.8465583)
+     add_compile_definitions(CAMERA_FOV_HEIGHT=1.6559684)
++elseif(CAMERA_MODEL STREQUAL "studio_sim")
++    # Booster Studio virtual K1 camera: 1280x720, fx=fy=649.46, cx=640, cy=360.
++    # Horizontal FOV = 2*atan(640/649.46) = 1.5570 rad (89.2 deg), vertical FOV
++    # = 2*atan(360/649.46) = 1.0122 rad (58.0 deg).
++    add_compile_definitions(CAMERA_WIDTH=1280)
++    add_compile_definitions(CAMERA_HEIGHT=720)
++    add_compile_definitions(DEPTH_CAMERA_WIDTH=1280)
++    add_compile_definitions(DEPTH_CAMERA_HEIGHT=720)
++    add_compile_definitions(CAMERA_FOV_WIDTH=1.5570)
++    add_compile_definitions(CAMERA_FOV_HEIGHT=1.0122)
+ else()
+-    message(FATAL_ERROR "Unknown camera model: '${CAMERA_MODEL}'. Use 'zed2', 'realsense', or 'booster_camera'.")
++    message(FATAL_ERROR "Unknown camera model: '${CAMERA_MODEL}'. Use 'zed2', 'realsense', 'booster_camera' or 'studio_sim'.")
+ endif()
+ 
+ if(SIMULATION_MODE)
+@@ -65,7 +79,7 @@ elseif(${ROBOT_MODEL} STREQUAL "t1")
+   add_compile_definitions(ROBOT_MODEL_T1)
+ endif()
+ 
+-if(${ROBOT_SUBMODEL} STREQUAL "T1_robocup_version")
++if("${ROBOT_SUBMODEL}" STREQUAL "T1_robocup_version")
+   add_compile_definitions(ROBOT_SUBMODEL_T1_ROBOCUP_VERSION)
+   message(STATUS "Using robot submodel: ${ROBOT_SUBMODEL}")
+ endif()
+@@ -88,6 +102,27 @@ else()
+         message(FATAL_ERROR "Unknown camera model: '${CAMERA_MODEL}'. Use 'zed2', 'booster_camera' or 'realsense'.")
+     endif()
+ endif()
++
++if(CAMERA_MODEL STREQUAL "studio_sim")
++  message(STATUS "Using Booster Studio simulation camera")
++  add_compile_definitions(STUDIO_SIM_CAMERA)
++endif()
++
++# The original sources use ARM NEON intrinsics in a handful of headers and
++# translation units.  SIMDe provides portable native aliases on x86_64.
++if(SIMULATION_MODE)
++  add_compile_definitions(SIMDE_ENABLE_NATIVE_ALIASES)
++  include_directories(${CMAKE_PREFIX_PATH}/include)
++endif()
++
++if(DETECTOR_BACKEND STREQUAL "ort")
++  message(STATUS "Using ONNX Runtime detector backend")
++  add_compile_definitions(DETECTOR_BACKEND_ORT)
++  add_compile_definitions(DETECTOR_INPUT_RGB)
++else()
++  message(STATUS "Using TensorRT detector backend")
++endif()
++
+ if(NOT CMAKE_BUILD_TYPE)
+   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Choose the type of build (Debug, Release, RelWithDebInfo, MinSizeRel)." FORCE)
+ endif()
+@@ -122,10 +157,9 @@ add_subdirectory(camera camera)
+ add_subdirectory(camera/pub_sub camera_pub_sub)
+ 
+ add_subdirectory(sensor/pub_sub sensor_pub_sub)
++add_subdirectory(sensor sensor)
+ if(SIMULATION_MODE)
+   add_subdirectory(sim_mock)
+-else()
+-  add_subdirectory(sensor sensor)
+ endif()
+ 
+ add_subdirectory(game_controller game_controller)
+@@ -178,7 +212,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
+   odometer
+   fastcdr
+   fastrtps
+-  foonathan_memory-0.7.3
++  foonathan_memory
+   fluxlog
+   fluxlog_vision
+   game_controller
+diff --git a/agents/dribble_k1.cpp b/agents/dribble_k1.cpp
+index 06115b1..925d78a 100644
+--- a/agents/dribble_k1.cpp
++++ b/agents/dribble_k1.cpp
+@@ -79,14 +79,42 @@ MotionCommand DribbleAgent::proceed(std::shared_ptr<Order> order) {
+     std::optional<RelBall> rel_ball = rel_ball_sub.latest();
+     std::optional<LocPosition> loc_position = loc_position_sub.latestIfExists();
+ 
++#ifndef STUDIO_SIM_CAMERA
+     if (!loc_position || loc_position->quality == 0) {
+         return MotionCommand::Nothing;
+     }
++#endif
+ 
+     if (!rel_ball) {
+         return MotionCommand::Nothing;
+     }
+ 
++#ifdef STUDIO_SIM_CAMERA
++    // Let WalkToPositionAgent bring us to 0.90 m facing the ball via pure visual servoing.
++    if (rel_ball->pos_rel.norm() > 0.90f) {
++        return MotionCommand::Nothing;
++    }
++    // If localization is lost/untrusted, push directly along the visible ball vector rather than
++    // orbiting into a wrong field yaw.
++    if (!loc_position || loc_position->quality < 0.30f) {
++        const float b_dist = rel_ball->pos_rel.norm();
++        const float b_ang = rel_ball->pos_rel.to_direction();
++        const float ang_good = 1.f - clamp(std::abs(b_ang) / 45_deg, 0.f, 1.f);
++        if (std::abs(b_ang) < 22_deg && b_dist < 0.55f) {
++            return MotionCommand::Walk(
++                    {.dx = 0.28f,
++                     .dy = clamp(rel_ball->pos_rel.y * 0.8f, -0.18f, 0.18f),
++                     .da = clamp(b_ang * 1.4f, -0.40f, 0.40f)},
++                    HeadFocus::BALL);
++        }
++        return MotionCommand::Walk(
++                {.dx = 0.16f * ang_good,
++                 .dy = clamp(rel_ball->pos_rel.y * 0.6f, -0.18f, 0.18f),
++                 .da = clamp(b_ang * 1.4f, -0.45f, 0.45f)},
++                HeadFocus::BALL);
++    }
++#endif
++
+     // float off_dx = param_tuner.getParameter("dx", 0.7f);
+     // float off_dy = param_tuner.getParameter("dy", 0.6f);
+     // float off_da = param_tuner.getParameter("da", 1.0f);
+@@ -136,7 +164,12 @@ MotionCommand DribbleAgent::proceed(std::shared_ptr<Order> order) {
+     float angle_correction_p = 2.f * ball_far;
+     float bturn_p = 0.35f;
+     float dribble_forward_p = 1.f;
++#ifdef STUDIO_SIM_CAMERA
++    // Keep extra standoff while orbiting behind the ball so it stays inside camera FOV.
++    float bturn_distance = (std::fabs(dribble_angle) > 0.55f) ? 0.32f : 0.20f;
++#else
+     float bturn_distance = 0.25f;
++#endif
+     float target_distance = 0.4f;
+     float dribble_bturn_damp = 2.8f - spreadFactor;
+     float dribble_ball_y_damp = 2.5f - spreadFactor;
+@@ -172,6 +205,19 @@ MotionCommand DribbleAgent::proceed(std::shared_ptr<Order> order) {
+     /*point_3d bturn_vec = {bturn_distance_correction,
+                         side_correction,
+                         angle_correction};*/
++#ifdef STUDIO_SIM_CAMERA
++    if (std::fabs(dribble_angle) > 0.65f && ball_distance < 0.70f) {
++        bturn_vec.x = std::min(bturn_vec.x, 0.08f);
++    } else if (std::fabs(dribble_angle) < 0.55f && std::fabs(ball_pos_rel.y) < 0.20f &&
++               ball_distance < 0.55f) {
++        bturn_vec.x = std::max(bturn_vec.x, 0.26f);
++    }
++    return MotionCommand::Walk({.dx = clamp(bturn_vec.x, -0.18f, 0.30f),
++                                .dy = clamp(bturn_vec.y, -0.25f, 0.25f),
++                                .da = clamp(bturn_vec.z, -0.45f, 0.45f)},
++                               HeadFocus::BALL);
++#else
+     return MotionCommand::Walk({.dx = bturn_vec.x, .dy = bturn_vec.y, .da = bturn_vec.z},
+                                HeadFocus::BALL);
++#endif
+ }
+\ No newline at end of file
+diff --git a/agents/localize.cpp b/agents/localize.cpp
+index 95b2cd2..65e97f4 100644
+--- a/agents/localize.cpp
++++ b/agents/localize.cpp
+@@ -4,7 +4,23 @@ MotionCommand LocalizeAgent::proceed(std::shared_ptr<Order> /* order */) {
+     std::optional<LocPosition> loc_position = loc_position_sub.latestIfExists();
+     float locQual = loc_position ? loc_position->quality : 0.0f;
+ 
+-    if (locQual < minQual || bestQual < minQualHysteresis) {
++#ifdef STUDIO_SIM_CAMERA
++    // Never hijack the robot to spin for field lines while the ball is already visible.
++    if (rel_ball_sub.latest()) {
++        lastLocTime = time_us();
++        return MotionCommand::Nothing;
++    }
++    const float eff_min_qual = 0.08f;
++    const float eff_min_qual_hyst = 0.25f;
++    const float loc_turn_da = 0.35f;
++#else
++    const float eff_min_qual = minQual;
++    const float eff_min_qual_hyst = minQualHysteresis;
++    const float loc_walk_dx = 0.35f;
++    const float loc_turn_da = 1.f;
++#endif
++
++    if (locQual < eff_min_qual || bestQual < eff_min_qual_hyst) {
+         int64_t lastLocAge = time_us() - lastLocTime;
+         int64_t lastLocTimeCycle = lastLocAge % (standTime + turnTime);
+         int cycle_number = lastLocAge / (standTime + turnTime);
+@@ -12,13 +28,15 @@ MotionCommand LocalizeAgent::proceed(std::shared_ptr<Order> /* order */) {
+         // Just try to find the position by looking around.
+         MotionCommand mc = MotionCommand::Stand(HeadFocus::LOC);
+ 
++#ifndef STUDIO_SIM_CAMERA
+         if (cycle_number != 0 && cycle_number % 4 == 0 && lastLocTimeCycle < 3_s) {
+-            mc = MotionCommand::Walk({.dx = 0.35, .dy = 0, .da = 0}, HeadFocus::LOC);
++            mc = MotionCommand::Walk({.dx = loc_walk_dx, .dy = 0, .da = 0}, HeadFocus::LOC);
+         }
++#endif
+ 
+         // If we stood there and haven't seen anything rotate slowly around ourself.
+         if (lastLocTimeCycle > standTime) {
+-            mc = MotionCommand::Walk({.dx = 0, .dy = 0, .da = 1.f}, HeadFocus::LOC);
++            mc = MotionCommand::Walk({.dx = 0, .dy = 0, .da = loc_turn_da}, HeadFocus::LOC);
+         }
+ 
+         bestQual = locQual;
+diff --git a/agents/localize.h b/agents/localize.h
+index ee4c268..d9977d8 100644
+--- a/agents/localize.h
++++ b/agents/localize.h
+@@ -3,6 +3,7 @@
+ #include <agent_base.h>
+ #include <stl_ext.h>
+ #include <localization_pub_sub.h>
++#include <multi_target_tracker_pub_sub.h>
+ #include <robot_time.h>
+ 
+ class LocalizeAgent : public AgentBase {
+@@ -15,6 +16,8 @@ private:
+ 
+     htwk::ChannelSubscriber<LocPosition> loc_position_sub =
+             loc_position_channel.create_subscriber();
++    htwk::ChannelSubscriber<std::optional<RelBall>> rel_ball_sub =
++            rel_ball_channel.create_subscriber();
+ 
+ 
+     float bestQual = 0;
+diff --git a/agents/search_ball.cpp b/agents/search_ball.cpp
+index 650e6b1..11e4c0d 100644
+--- a/agents/search_ball.cpp
++++ b/agents/search_ball.cpp
+@@ -26,7 +26,12 @@ MotionCommand BallSearchAgent::proceed(std::shared_ptr<Order> order) {
+             wtp_order->mode == WalkToPositionOrder::Mode::FOCUS_DIRECTION)
+             return MotionCommand::Nothing;
+         if (wtp_order->mode == WalkToPositionOrder::Mode::STRIKER &&
+-            pos_sub.latest().position.point().dist(wtp_order->pos.point()) > 1.f) {
++            pos_sub.latest().position.point().dist(wtp_order->pos.point()) > 1.f
++#ifdef STUDIO_SIM_CAMERA
++            // If we have walked blindly without seeing the ball for >8s, pause and scan 360.
++            && ballNotSeenTime < 8._s
++#endif
++        ) {
+             return MotionCommand::Nothing;
+         }
+         if (wtp_order->mode == WalkToPositionOrder::Mode::SUPPORTER && striker && striker->ball)
+@@ -35,8 +40,19 @@ MotionCommand BallSearchAgent::proceed(std::shared_ptr<Order> order) {
+     if (isOrder<KeepGoalOrder>(order) && striker && striker->ball)
+         return MotionCommand::Nothing;
+ 
++#ifdef STUDIO_SIM_CAMERA
++    const int64_t nearResponseTime = is_striker ? 1.8_s : 1.0_s;
++    const int64_t farResponseTime = 2.0_s;
++    const float fast_da = 0.38f;
++    const float med_da = 0.35f;
++    const float slow_da = 0.28f;
++#else
+     const int64_t nearResponseTime = is_striker ? 2._s : .75_s;
+     const int64_t farResponseTime = 2._s;
++    const float fast_da = 1.9f;
++    const float med_da = 1.6f;
++    const float slow_da = 1.0f;
++#endif
+     const int64_t nearFastSearchTime = 2._s;
+     const int64_t longResponseTime = 8._s;
+     const int64_t hypoNearWaitTime = 0.3_s;
+@@ -55,27 +71,27 @@ MotionCommand BallSearchAgent::proceed(std::shared_ptr<Order> order) {
+     if (lastBallDist < maxBallDist && ballNotSeenTime < nearFastSearchTime) {
+         // We just lost the ball, rotate fast back where it just was.
+         if (ballLastSide == Side::LEFT)
+-            return MotionCommand::Walk({.dx = 0, .dy = 0.0, .da = 1.9f},
++            return MotionCommand::Walk({.dx = 0, .dy = 0.0, .da = fast_da},
+                                        HeadFocus::BALL_SEARCH_LEFT);
+         else
+-            return MotionCommand::Walk({.dx = 0, .dy = 0.0, .da = -1.9f},
++            return MotionCommand::Walk({.dx = 0, .dy = 0.0, .da = -fast_da},
+                                        HeadFocus::BALL_SEARCH_RIGHT);
+     } else if (ballNotSeenTime < longResponseTime) {
+         // We just lost the ball for a longer time, rotate slower to find it.
+         if (ballLastSide == Side::LEFT)
+-            return MotionCommand::Walk({.dx = 0, .dy = 0.0, .da = 1.6f},
++            return MotionCommand::Walk({.dx = 0, .dy = 0.0, .da = med_da},
+                                        HeadFocus::BALL_SEARCH_LEFT);
+         else
+-            return MotionCommand::Walk({.dx = 0, .dy = 0.0, .da = -1.6f},
++            return MotionCommand::Walk({.dx = 0, .dy = 0.0, .da = -med_da},
+                                        HeadFocus::BALL_SEARCH_RIGHT);
+     } else {
+         // The ball is lost for quite some time. Search even more slowly so the images are
+         // clearer.
+         if (ballLastSide == Side::LEFT)
+-            return MotionCommand::Walk({.dx = 0.0f, .dy = 0.0, .da = 1.0f},
++            return MotionCommand::Walk({.dx = 0.0f, .dy = 0.0, .da = slow_da},
+                                        HeadFocus::BALL_SEARCH_LEFT);
+         else
+-            return MotionCommand::Walk({.dx = 0.0f, .dy = 0.0, .da = -1.0f},
++            return MotionCommand::Walk({.dx = 0.0f, .dy = 0.0, .da = -slow_da},
+                                        HeadFocus::BALL_SEARCH_RIGHT);
+     }
+ }
+diff --git a/agents/walk_to_pos.cpp b/agents/walk_to_pos.cpp
+index a88ce2f..a40466a 100644
+--- a/agents/walk_to_pos.cpp
++++ b/agents/walk_to_pos.cpp
+@@ -83,17 +83,60 @@ MotionCommand WalkToPositionAgent::proceed(std::shared_ptr<Order> order) {
+         if (wtp_order->head_focus)
+             focus = *wtp_order->head_focus;
+     } else if (isOrder<MoveBallGoalOrder>(order)) {
+-        auto* mbg_order = dynamic_cast<MoveBallGoalOrder*>(order.get());
+         std::optional<RelBall> rel_ball = rel_ball_sub.latest();
++        if (!rel_ball) {
++            return MotionCommand::Nothing;
++        }
++#ifdef STUDIO_SIM_CAMERA
++        // Pure robot-relative visual servoing toward the ball: immune to loc yaw/XY drift
++        // and avoids the omni_dist=3m + dest.a=0 trap that turned away from the ball.
++        const float ball_dist = rel_ball->pos_rel.norm();
++        const float ball_angle = rel_ball->pos_rel.to_direction();
++        const float angle_goodness = 1.f - clamp(std::abs(ball_angle) / 60_deg, 0.f, 1.f);
++        return MotionCommand::Walk(
++                {.dx = clamp(ball_dist * 0.6f, 0.f, 0.28f) * angle_goodness,
++                 .dy = 0.f,
++                 .da = clamp(ball_angle * 1.4f, -0.45f, 0.45f)},
++                HeadFocus::BALL);
++#else
+         dest = {LocalizationUtils::relToAbs(rel_ball->pos_rel, current_pos->position), 0};
+         focus = HeadFocus::BALL;
+         omni_dist = 3.0f;  // Change also in dribble.cpp!!
++#endif
+     } else {
+         auto* kg_order = dynamic_cast<KeepGoalOrder*>(order.get());
+         dest = handelHeadAngle(kg_order->pos, WalkToPositionOrder::Mode::SUPPORTER,
+                                current_pos->position);
+     }
+ 
++#ifdef STUDIO_SIM_CAMERA
++    // Keep walk targets inside field lines so false detections or edge drifts don't push into walls.
++    if (!isOrder<KeepGoalOrder>(order)) {
++        const float max_fx = SoccerField::length() / 2.f - 0.15f;
++        const float max_fy = SoccerField::width() / 2.f - 0.15f;
++        dest.x = clamp(dest.x, -max_fx, max_fx);
++        dest.y = clamp(dest.y, -max_fy, max_fy);
++    }
++    if (current_pos->quality > 0.25f) {
++        const float bound_x = SoccerField::length() / 2.f + 0.15f;
++        const float bound_y = SoccerField::width() / 2.f + 0.15f;
++        if (std::abs(current_pos->position.x) > bound_x ||
++            std::abs(current_pos->position.y) > bound_y) {
++            point_2d safe_in(clamp(current_pos->position.x, -(SoccerField::length() / 2.f - 0.8f),
++                                   SoccerField::length() / 2.f - 0.8f),
++                             clamp(current_pos->position.y, -(SoccerField::width() / 2.f - 0.8f),
++                                   SoccerField::width() / 2.f - 0.8f));
++            point_2d to_in = safe_in - current_pos->position.point();
++            float desired_a = to_in.to_direction();
++            float err_a = normalizeRotation(desired_a - current_pos->position.a);
++            float good = 1.f - clamp(std::abs(err_a) / 70_deg, 0.f, 1.f);
++            return MotionCommand::Walk(
++                    {.dx = 0.22f * good, .dy = 0.f, .da = clamp(err_a * 1.5f, -0.45f, 0.45f)},
++                    HeadFocus::LOC);
++        }
++    }
++#endif
++
+     htwk::log_rerun("soccerfield/agents/walk_to_pos/dest",
+                     rerun::LineStrips2D(
+                             {{{{current_pos->position.point().x, current_pos->position.point().y},
+@@ -131,10 +174,20 @@ MotionCommand WalkToPositionAgent::proceed(std::shared_ptr<Order> order) {
+             std::abs(normalizeRotation(dest.a - current_pos->position.a)) < 90_deg) {
+             focus = HeadFocus::BALL_GOALIE;
+         }
++#ifdef STUDIO_SIM_CAMERA
++        constexpr float max_vx = 0.28f;
++        constexpr float max_vy = 0.25f;
++        constexpr float max_va = 0.45f;
++#else
++        constexpr float max_vx = 1.0f;
++        constexpr float max_vy = 0.75f;
++        constexpr float max_va = 1.0f;
++#endif
+         return MotionCommand::Walk(
+-                {.dx = clamp(dest_rel.x * 1.f, -0.15f, 1.0f),
+-                 .dy = clamp(dest_rel.y * 1.f, -.75f, .75f),
+-                 .da = clamp(normalizeRotation(dest.a - current_pos->position.a) * 2.f, -1.f, 1.f)},
++                {.dx = clamp(dest_rel.x * 1.f, -0.15f, max_vx),
++                 .dy = clamp(dest_rel.y * 1.f, -max_vy, max_vy),
++                 .da = clamp(normalizeRotation(dest.a - current_pos->position.a) * 2.f, -max_va,
++                             max_va)},
+                 focus);
+     }
+ 
+@@ -161,22 +214,15 @@ MotionCommand WalkToPositionAgent::proceed(std::shared_ptr<Order> order) {
+         float speed = 1.0f * avoidance_side_decision;
+         bool far_blocked = near_obstacle_tracker_result->corridorBlocked(0.6f, 0.4f);
+         bool near_blocked = near_obstacle_tracker_result->corridorBlocked(0.375f, 0.5f);
+-        if (near_blocked)
+-            return MotionCommand::Walk(
+-                    {.dx = -0.13f,
+-                     .dy = speed / 1.25f,
+-                     .da = -speed / 1.25f / dest_rel.magnitude() + dest_rel.to_direction()},
+-                    focus);
+-        else if (far_blocked)
+-            return MotionCommand::Walk(
+-                    {.dx = 0.f,
+-                     .dy = speed,
+-                     .da = -speed / dest_rel.magnitude() + dest_rel.to_direction()},
+-                    focus);
+-        return MotionCommand::Walk({.dx = 0.12f,
+-                                    .dy = speed,
+-                                    .da = -speed / dest_rel.magnitude() + dest_rel.to_direction()},
+-                                   focus);
++        float obs_dx = near_blocked ? -0.13f : (far_blocked ? 0.f : 0.12f);
++        float obs_dy = near_blocked ? (speed / 1.25f) : speed;
++        float obs_da = -obs_dy / std::max(0.4f, dest_rel.magnitude()) + dest_rel.to_direction();
++#ifdef STUDIO_SIM_CAMERA
++        obs_dx = clamp(obs_dx, -0.18f, 0.25f);
++        obs_dy = clamp(obs_dy, -0.25f, 0.25f);
++        obs_da = clamp(obs_da, -0.45f, 0.45f);
++#endif
++        return MotionCommand::Walk({.dx = obs_dx, .dy = obs_dy, .da = obs_da}, focus);
+     } else if (avoidance_side_decision != 0 && time_us() > avoidance_side_decision_reset_time) {
+         avoidance_side_decision = 0;
+     }
+@@ -191,9 +237,17 @@ MotionCommand WalkToPositionAgent::proceed(std::shared_ptr<Order> order) {
+     float dest_angle = normalizeRotation(dest_vec.to_direction() - current_pos->position.a);
+     float angle_goodness = 1.f - clamp(std::abs(dest_angle) / 90_deg, 0.f, 1.f);
+ 
++#ifdef STUDIO_SIM_CAMERA
++    constexpr float far_max_vx = 0.28f;
++    constexpr float far_max_va = 0.45f;
++#else
++    constexpr float far_max_vx = 1.0f;
++    constexpr float far_max_va = 1.5f;
++#endif
+     return MotionCommand::Walk(
+-            {.dx = 1.0f * angle_goodness,
++            {.dx = far_max_vx * angle_goodness,
+              .dy = 0.f,
+-             .da = clamp(dest_angle * 2.f * (1.f - 0.7f * angle_goodness), -1.5f, 1.5f)},
++             .da = clamp(dest_angle * 2.f * (1.f - 0.7f * angle_goodness), -far_max_va,
++                         far_max_va)},
+             focus);
+ }
+diff --git a/booster_sdk.cmake b/booster_sdk.cmake
+index 79cedff..cdf9264 100644
+--- a/booster_sdk.cmake
++++ b/booster_sdk.cmake
+@@ -1,3 +1,10 @@
++# Booster SDK against the x86 simulation sysroot.
++#
++# Differences from the original file:
++#  * the foonathan memory archive name is discovered instead of hard-coding
++#    0.7.3 (the virtual-robot image ships 0.7.1, the ROS 2 Humble build);
++#  * FastDDS/fastcdr/foonathan headers come from the sysroot include dir.
++
+ set(BOOSTER_SDK_DIR ${CMAKE_PREFIX_PATH})
+ 
+ add_library(booster_robotics_sdk STATIC IMPORTED)
+@@ -6,12 +13,9 @@ target_include_directories(booster_robotics_sdk INTERFACE
+   ${BOOSTER_SDK_DIR}/include/
+ )
+ 
+-
+ add_library(fastcdr SHARED IMPORTED)
+ add_library(fastrtps SHARED IMPORTED)
+-add_library(foonathan_memory-0.7.3 STATIC IMPORTED)
+ 
+-# For cross-compiled arm64 libraries
+ set_target_properties(booster_robotics_sdk PROPERTIES
+   IMPORTED_LOCATION ${BOOSTER_SDK_DIR}/lib/libbooster_robotics_sdk.a
+ )
+@@ -24,15 +28,17 @@ set_target_properties(fastrtps PROPERTIES
+   IMPORTED_LOCATION ${BOOSTER_SDK_DIR}/lib/libfastrtps.so
+ )
+ 
+-set_target_properties(foonathan_memory-0.7.3 PROPERTIES
+-  IMPORTED_LOCATION ${BOOSTER_SDK_DIR}/lib/libfoonathan_memory-0.7.3.a
+-)
++file(GLOB _foonathan_archives "${BOOSTER_SDK_DIR}/lib/libfoonathan_memory-*.a")
++list(GET _foonathan_archives 0 _foonathan_archive)
++
++add_library(foonathan_memory STATIC IMPORTED)
++set_target_properties(foonathan_memory PROPERTIES IMPORTED_LOCATION ${_foonathan_archive})
+ 
+ message(STATUS "Booster-SDK is ${BOOSTER_SDK_DIR}/lib/libbooster_robotics_sdk.a")
++message(STATUS "foonathan memory: ${_foonathan_archive}")
+ 
+ install(FILES
+   ${BOOSTER_SDK_DIR}/lib/libfastcdr.so
+   ${BOOSTER_SDK_DIR}/lib/libfastrtps.so
+-  ${BOOSTER_SDK_DIR}/lib/libfoonathan_memory-0.7.3.a
++  ${_foonathan_archive}
+   DESTINATION lib/)
+-
+diff --git a/camera/CMakeLists.txt b/camera/CMakeLists.txt
+index 97d3fbe..e0a70d2 100644
+--- a/camera/CMakeLists.txt
++++ b/camera/CMakeLists.txt
+@@ -19,8 +19,11 @@ elseif (CAMERA_MODEL STREQUAL "booster_camera")
+     add_subdirectory(booster_camera)
+     target_link_libraries(camera PRIVATE camera_booster_camera)
+     target_link_libraries(camera_booster_camera PRIVATE rt)
++elseif (CAMERA_MODEL STREQUAL "studio_sim")
++    add_subdirectory(studio_sim)
++    target_link_libraries(camera PRIVATE camera_studio_sim)
+ else()
+-  message(FATAL_ERROR "Unknown camera model: '${CAMERA_MODEL}'. Use 'zed2', 'realsense' or 'booster_camera'.")
++  message(FATAL_ERROR "Unknown camera model: '${CAMERA_MODEL}'. Use 'zed2', 'realsense', 'booster_camera' or 'studio_sim'.")
+ endif()
+ 
+ target_link_libraries(camera PUBLIC
+diff --git a/camera/camera.cpp b/camera/camera.cpp
+index 6c346a8..c20f274 100644
+--- a/camera/camera.cpp
++++ b/camera/camera.cpp
+@@ -1,5 +1,7 @@
+ #include "camera.h"
+ 
++#include <cstdlib>
++
+ #include "named_thread.h"
+ #include "pub_sub/camera_pub_sub.h"
+ 
+@@ -27,6 +29,14 @@ std::unique_ptr<htwk::Camera> htwk::choose_camera() {
+     return htwk::Camera::create_camera<Booster_Camera>();
+ }
+ 
++#elif defined(STUDIO_SIM_CAMERA)
++
++#include <studio_sim_camera.h>
++
++std::unique_ptr<htwk::Camera> htwk::choose_camera() {
++    return htwk::Camera::create_camera<StudioSimCamera>();
++}
++
+ #else
+ #error "No valid camera selected"
+ 
+@@ -54,6 +64,11 @@ htwk::Camera::Camera(std::unique_ptr<CameraConnector> connector)
+ void htwk::Camera::stop() {
+     connector->stop();
+     running = false;
++    // Join the capture thread: destroying a joinable std::thread calls
++    // std::terminate (observed as SIGABRT on Ctrl+C).
++    if (cam_thread.joinable()) {
++        cam_thread.join();
++    }
+ }
+ 
+ void htwk::Camera::publishFrame() {
+@@ -63,7 +78,15 @@ void htwk::Camera::publishFrame() {
+         return;
+     }
+ 
+-    auto imu_joint_states = imu_joint_states_subscriber.latest();
++    std::shared_ptr<IMUJointState> imu_joint_states;
++#ifdef STUDIO_SIM_CAMERA
++    if (auto hist = imu_joint_history.get_nearest(img->timestamp_us)) {
++        imu_joint_states = *hist;
++    }
++#endif
++    if (!imu_joint_states) {
++        imu_joint_states = imu_joint_states_subscriber.latest();
++    }
+     if (!imu_joint_states) {
+         LOG_F(WARNING, "no imu joint states");
+         return;
+@@ -72,7 +95,17 @@ void htwk::Camera::publishFrame() {
+     MotorState head_yaw = imu_joint_states->serial[static_cast<size_t>(JointIndex::kHeadYaw)];
+     MotorState head_pitch = imu_joint_states->serial[static_cast<size_t>(JointIndex::kHeadPitch)];
+ #if defined(ROBOT_MODEL_K1)
+-    img->cam_pose_ptr = std::make_shared<CamPose>(0.435f, imu_joint_states->imu.toOld().gyr,
++#ifdef STUDIO_SIM_CAMERA
++    // 0.465 + 0.02 (foot_height) + 0.31 (torso_length) + 0.108 (cam_neck.z) = 0.903 m
++    // matches K1.xml standing camera height (~0.9034 m at head_pitch=0).
++    static const float k1_leg_height = []() {
++        const char* env = std::getenv("HYWK_K1_LEG_HEIGHT");
++        return (env && *env) ? std::strtof(env, nullptr) : 0.465f;
++    }();
++#else
++    constexpr float k1_leg_height = 0.435f;
++#endif
++    img->cam_pose_ptr = std::make_shared<CamPose>(k1_leg_height, imu_joint_states->imu.toOld().gyr,
+                                                   YawPitch(head_yaw.q, head_pitch.q), img->HEIGHT,
+                                                   img->fx, img->fy, img->cx, img->cy);
+     float yaw_diff = head_yaw.q - last_cam_pose.head_angles.yaw;
+diff --git a/camera/pub_sub/image.h b/camera/pub_sub/image.h
+index b5293a2..d963532 100644
+--- a/camera/pub_sub/image.h
++++ b/camera/pub_sub/image.h
+@@ -4,6 +4,15 @@
+ #include <memory>
+ #include <vector>
+ 
++// BGR2YUV444 uses NEON intrinsics.  On x86 the simulation build maps them to
++// SIMDe's portable implementations (SIMDE_ENABLE_NATIVE_ALIASES is set by the
++// CMake simulation profile).
++#if defined(__ARM_NEON) || defined(__aarch64__)
++#include <arm_neon.h>
++#else
++#include <simde/arm/neon.h>
++#endif
++
+ #include "odometer.h"
+ #include "robot_time.h"
+ #include "fluxlog_vision.h"
+diff --git a/camera/studio_sim/CMakeLists.txt b/camera/studio_sim/CMakeLists.txt
+new file mode 100644
+index 0000000..0b75e06
+--- /dev/null
++++ b/camera/studio_sim/CMakeLists.txt
+@@ -0,0 +1,23 @@
++cmake_minimum_required(VERSION 3.22)
++
++project(camera_studio_sim)
++
++add_library(${PROJECT_NAME} STATIC
++    studio_sim_camera.cpp
++    studio_sim_camera.h
++)
++
++target_include_directories(${PROJECT_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
++
++target_link_libraries(${PROJECT_NAME} PUBLIC
++    camera_pub_sub
++    sensor_pub_sub
++    cam_pose
++    fluxlog
++    time
++    ${CMAKE_DL_LIBS}
++    rt
++    pthread
++)
++
++target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_20)
+diff --git a/camera/studio_sim/studio_sim_camera.cpp b/camera/studio_sim/studio_sim_camera.cpp
+new file mode 100644
+index 0000000..882ccbd
+--- /dev/null
++++ b/camera/studio_sim/studio_sim_camera.cpp
+@@ -0,0 +1,215 @@
++#include "studio_sim_camera.h"
++
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <cstddef>
++#include <chrono>
++#include <cstdlib>
++#include <cstring>
++#include <stdexcept>
++
++#include "image.h"
++#include "logging.h"
++#include "robot_time.h"
++
++namespace {
++
++// Intrinsics reported by /rgbd_camera/rgb/camera_info in Booster Studio
++// (docs/00 section 21).  Overridable for experiments.
++float env_float(const char* name, float fallback) {
++    const char* v = getenv(name);
++    if (!v || !*v)
++        return fallback;
++    return std::stof(v);
++}
++
++int64_t header_to_us(const hywk_sim::ShmHeader& h) {
++    const int64_t sec = static_cast<int64_t>(h.timestamp_sec);
++    const int64_t nsec = static_cast<int64_t>(h.timestamp_nanosec);
++    if (sec == 0 && nsec == 0)
++        return time_us();
++    return sec * 1'000'000 + nsec / 1'000;
++}
++
++}  // namespace
++
++StudioSimCamera::StudioSimCamera() = default;
++
++StudioSimCamera::~StudioSimCamera() {
++    stop();
++}
++
++void StudioSimCamera::open_shm() {
++    fd_ = shm_open(hywk_sim::kRgbShmName, O_RDONLY, 0666);
++    if (fd_ == -1) {
++        throw std::runtime_error(std::string("shm_open(") + hywk_sim::kRgbShmName +
++                                 ") failed: " + strerror(errno) +
++                                 " - is sim_bridge/hywk_cam_shm_bridge.py running?");
++    }
++
++    struct stat st {};
++    if (fstat(fd_, &st) == -1) {
++        close(fd_);
++        fd_ = -1;
++        throw std::runtime_error(std::string("fstat failed: ") + strerror(errno));
++    }
++    size_ = static_cast<size_t>(st.st_size);
++
++    ptr_ = mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
++    if (ptr_ == MAP_FAILED) {
++        ptr_ = nullptr;
++        close(fd_);
++        fd_ = -1;
++        throw std::runtime_error(std::string("mmap failed: ") + strerror(errno));
++    }
++
++    sem_ = sem_open(hywk_sim::kRgbSemName, 0);
++    if (sem_ == SEM_FAILED) {
++        munmap(ptr_, size_);
++        ptr_ = nullptr;
++        close(fd_);
++        fd_ = -1;
++        throw std::runtime_error(std::string("sem_open(") + hywk_sim::kRgbSemName +
++                                 ") failed: " + strerror(errno));
++    }
++
++    LOG_F(INFO, "StudioSimCamera: attached to %s (%zu bytes)", hywk_sim::kRgbShmName, size_);
++}
++
++void StudioSimCamera::close_shm() {
++    if (sem_ != SEM_FAILED) {
++        sem_close(sem_);
++        sem_ = SEM_FAILED;
++    }
++    if (ptr_) {
++        munmap(ptr_, size_);
++        ptr_ = nullptr;
++    }
++    if (fd_ != -1) {
++        close(fd_);
++        fd_ = -1;
++    }
++}
++
++void StudioSimCamera::start() {
++    open_shm();
++    running_ = true;
++    reader_ = std::thread([this]() { reader_thread(); });
++}
++
++void StudioSimCamera::stop() {
++    running_ = false;
++    if (sem_ != SEM_FAILED) {
++        sem_post(sem_);  // wake the reader so it can observe running_ == false
++    }
++    if (reader_.joinable()) {
++        reader_.join();
++    }
++    close_shm();
++}
++
++void StudioSimCamera::reader_thread() {
++    while (running_) {
++        // 200 ms timeout keeps stop() responsive even if the bridge dies.
++        struct timespec ts {};
++        clock_gettime(CLOCK_REALTIME, &ts);
++        ts.tv_nsec += 200'000'000;
++        if (ts.tv_nsec >= 1'000'000'000) {
++            ts.tv_sec += 1;
++            ts.tv_nsec -= 1'000'000'000;
++        }
++        int rc = sem_timedwait(sem_, &ts);
++        if (!running_)
++            break;
++        if (rc == -1)
++            continue;  // ETIMEDOUT: no new frame
++
++        const auto* header = static_cast<const hywk_sim::ShmHeader*>(ptr_);
++        if (header->encoding_len == 0 || header->width == 0 || header->height == 0) {
++            continue;
++        }
++        const size_t header_bytes = offsetof(hywk_sim::ShmHeader, encoding) + header->encoding_len;
++        const size_t expected = static_cast<size_t>(header->step) * header->height;
++        const size_t depth_bytes =
++                static_cast<size_t>(header->depth_step) * header->depth_height;
++        if (header_bytes + expected + depth_bytes > size_) {
++            LOG_F(WARNING, "StudioSimCamera: frame does not fit into shm (%zu + %zu > %zu)",
++                  header_bytes, expected, size_);
++            continue;
++        }
++
++        if (header->width != CAMERA_WIDTH || header->height != CAMERA_HEIGHT) {
++            LOG_F(WARNING, "StudioSimCamera: got %ux%u, firmware expects %dx%d",
++                  header->width, header->height, CAMERA_WIDTH, CAMERA_HEIGHT);
++        }
++
++        auto img = std::make_shared<Image>();
++        img->frame_id = ++frame_counter_;
++        img->timestamp_us = header_to_us(*header);
++        img->timestamp_camera = img->timestamp_us;
++        img->fx = env_float("HYWK_CAM_FX", 649.46f);
++        img->fy = env_float("HYWK_CAM_FY", 649.46f);
++        img->cx = env_float("HYWK_CAM_CX", 640.0f);
++        img->cy = env_float("HYWK_CAM_CY", 360.0f);
++        img->depth_width = static_cast<int>(header->depth_width);
++        img->depth_height = static_cast<int>(header->depth_height);
++        img->depth_data.assign(static_cast<size_t>(header->depth_width) * header->depth_height, 0);
++
++        const uint8_t* src = reinterpret_cast<const uint8_t*>(ptr_) + header_bytes;
++
++        // Depth is mono16 millimetres (renderer camera_info says 16UC1).  Fill
++        // both the scaled and the metre buffers; HTWKVision's plane RANSAC and
++        // the obstacle detector read data_depth_m.
++        if (depth_bytes > 0 && header->depth_width == DEPTH_CAMERA_WIDTH &&
++            header->depth_height == DEPTH_CAMERA_HEIGHT) {
++            const uint8_t* depth_src = src + expected;
++            for (uint32_t y = 0; y < header->depth_height; ++y) {
++                const uint16_t* row = reinterpret_cast<const uint16_t*>(
++                        depth_src + static_cast<size_t>(y) * header->depth_step);
++                const size_t base = static_cast<size_t>(y) * DEPTH_CAMERA_WIDTH;
++                for (uint32_t x = 0; x < header->depth_width; ++x) {
++                    const uint16_t mm = row[x];
++                    img->data_depth_scaled[base + x] = mm;
++                    img->data_depth_m[base + x] = static_cast<float>(mm) * Image::DEPTH_SCALE;
++                    img->depth_data[base + x] = mm;
++                }
++            }
++        }
++
++        const size_t copy_bytes =
++                std::min<size_t>(img->data_bgra.size(),
++                                 static_cast<size_t>(header->step) * header->height);
++        if (header->step == static_cast<uint32_t>(CAMERA_WIDTH) * 4) {
++            std::memcpy(img->data_bgra.data(), src, copy_bytes);
++        } else {
++            for (uint32_t y = 0; y < header->height; ++y) {
++                std::memcpy(img->data_bgra.data() + static_cast<size_t>(y) * CAMERA_WIDTH * 4,
++                            src + static_cast<size_t>(y) * header->step,
++                            std::min<size_t>(static_cast<size_t>(CAMERA_WIDTH) * 4, header->step));
++            }
++        }
++
++        {
++            std::lock_guard<std::mutex> lock(mtx_);
++            latest_ = std::move(img);
++        }
++        cv_.notify_one();
++    }
++}
++
++std::shared_ptr<Image> StudioSimCamera::get_image() {
++    std::unique_lock<std::mutex> lock(mtx_);
++    if (!cv_.wait_for(lock, std::chrono::seconds(2),
++                      [this]() { return latest_ != nullptr || !running_; })) {
++        LOG_F(WARNING, "StudioSimCamera: no frame for 2 s");
++        return nullptr;
++    }
++    auto img = std::move(latest_);
++    latest_.reset();
++    return img;
++}
+diff --git a/camera/studio_sim/studio_sim_camera.h b/camera/studio_sim/studio_sim_camera.h
+new file mode 100644
+index 0000000..14a7df9
+--- /dev/null
++++ b/camera/studio_sim/studio_sim_camera.h
+@@ -0,0 +1,81 @@
++#pragma once
++
++#include <semaphore.h>
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <thread>
++
++#include "../camera_connector.h"
++
++namespace hywk_sim {
++
++// POSIX shared-memory objects written by sim/sim_bridge/hywk_cam_shm_bridge.py
++// and read by StudioSimCamera.
++constexpr const char* kRgbShmName = "/HYWK_Sim_rgb_shm";
++constexpr const char* kRgbSemName = "/HYWK_Sim_rgb_sem";
++
++// Layout written by sim/sim_bridge/hywk_cam_shm_bridge.py.  Colour and depth
++// are delivered in one shared-memory frame:
++//
++//   48-byte header | encoding ("bgra\0") | BGRA (step*height) | depth (uint16)
++//
++// The header is kept at 48 bytes (8*2 + 4*8) so the Python struct format is
++// "<QQIIIIIIII" with no implicit padding.
++struct ShmHeader {
++    uint64_t timestamp_sec;
++    uint64_t timestamp_nanosec;
++    uint32_t width;
++    uint32_t height;
++    uint32_t step;
++    uint32_t encoding_len;
++    uint32_t depth_width;
++    uint32_t depth_height;
++    uint32_t depth_step;
++    uint32_t reserved;
++    char encoding[];
++};
++
++}  // namespace hywk_sim
++
++/**
++ * Camera connector for the Booster Studio simulation.
++ *
++ * The host-side booster-camera-renderer publishes JPEG frames on the ROS 2
++ * topic /rgbd_camera/rgb/image_compressed inside the Studio container.  The
++ * Python bridge (sim/sim_bridge/hywk_cam_shm_bridge.py) decodes those frames
++ * and copies raw BGRA into POSIX shared memory.  This connector reads that
++ * buffer and hands full Image objects to htwk::Camera, which computes the
++ * camera pose from the IMU/head joint states and converts to YUV.
++ */
++class StudioSimCamera : public htwk::CameraConnector {
++public:
++    StudioSimCamera();
++    ~StudioSimCamera() override;
++
++    void start() override;
++    void stop() override;
++
++private:
++    std::shared_ptr<Image> get_image() override;
++
++    void open_shm();
++    void close_shm();
++    void reader_thread();
++
++    void* ptr_ = nullptr;
++    size_t size_ = 0;
++    int fd_ = -1;
++    sem_t* sem_ = SEM_FAILED;
++
++    std::thread reader_;
++    std::atomic<bool> running_{false};
++
++    std::mutex mtx_;
++    std::condition_variable cv_;
++    std::shared_ptr<Image> latest_;
++    uint64_t frame_counter_ = 0;
++};
+diff --git a/fluxlog/logging.cpp b/fluxlog/logging.cpp
+index 3c2e9a9..f81f782 100644
+--- a/fluxlog/logging.cpp
++++ b/fluxlog/logging.cpp
+@@ -44,7 +44,11 @@ std::string init_logging_folder() {
+     static const std::string logging_folder =
+             "/home/booster/Workspace/logs/" + std::string(time_str);
+ #elif ROBOT_MODEL_K1
+-    static const std::string logging_folder = "/home/booster/logs/" + std::string(time_str);
++    // The simulation container has no /home/booster volume; HYWK_LOG_DIR
++    // (docs/07 section 2, item 10) redirects logs into the workspace.
++    static const std::string base =
++            std::getenv("HYWK_LOG_DIR") ? std::getenv("HYWK_LOG_DIR") : "/home/booster/logs";
++    static const std::string logging_folder = base + "/" + std::string(time_str);
+ #else
+     static const std::string logging_folder = "/tmp/logs/" + std::to_string(time_us());
+ #endif
+@@ -81,9 +85,17 @@ rerun::RecordingStream& init_online_stream() {
+     static rerun::RecordingStream rerun_online_stream_("fw_salvador_online");
+     std::string path = logging_path() + "/online_stream.rrd";
+ 
++    // The rerun viewer is optional in the simulation (docs/07 section 3).  With
++    // HYWK_RERUN_ONLINE=0 the "online" stream writes to a file instead of
++    // connecting to a gRPC proxy that may not exist.
++    if (const char* online = std::getenv("HYWK_RERUN_ONLINE"); online && std::string(online) == "0") {
++        rerun_online_stream_.save(path).exit_on_failure();
++        return rerun_online_stream_;
++    }
++
+     std::string server_ip = rerun_ip_address.empty() ? "127.0.0.1" : rerun_ip_address;
+     std::string server_url = "rerun+http://" + server_ip + "/proxy";
+-    printf(server_url.c_str());
++    printf("%s", server_url.c_str());
+     rerun_online_stream_.connect_grpc(server_url).exit_on_failure();
+     return rerun_online_stream_;
+ }
+diff --git a/head_control_nao/head_control.cpp b/head_control_nao/head_control.cpp
+index abef49d..e38646f 100644
+--- a/head_control_nao/head_control.cpp
++++ b/head_control_nao/head_control.cpp
+@@ -99,10 +99,12 @@ YawPitch HeadControl::proceed(const MotionCommand& motion_command) {
+         cur_focus = loc_position.quality > 0.7f ? HeadFocus::BALL : HeadFocus::LOC;
+     time_step += (time - last_time) / 1'000'000.f;
+ 
++    std::optional<float> cur_imu_yaw;
+ #ifdef ROBOT_MODEL_K1
+     if (std::shared_ptr<IMUJointState> imu_joint_state = imu_joint_states_sub.latest()) {
+         head_pos = {imu_joint_state->serial[static_cast<size_t>(JointIndex::kHeadYaw)].q,
+                     imu_joint_state->serial[static_cast<size_t>(JointIndex::kHeadPitch)].q};
++        cur_imu_yaw = imu_joint_state->imu.rpy[2];
+     }
+ #elif ROBOT_MODEL_T1
+ // Booster doesn't set the head angles very well, so we just simulate it.
+@@ -110,8 +112,22 @@ YawPitch HeadControl::proceed(const MotionCommand& motion_command) {
+     LOG_F(Error, "Unknown robot model in head control");
+ #endif
+ 
++#ifdef STUDIO_SIM_CAMERA
++    constexpr float loc_sweep_w = 1.2f;
++    constexpr float ball_sweep_w = 1.4f;
++    constexpr float obs_sweep_w = 1.2f;
++    constexpr float search_yaw_w = 1.5f;
++    constexpr float search_pitch_w = 3.0f;
++#else
++    constexpr float loc_sweep_w = 2.f;
++    constexpr float ball_sweep_w = 3.f;
++    constexpr float obs_sweep_w = 2.f;
++    constexpr float search_yaw_w = 3.f;
++    constexpr float search_pitch_w = 6.f;
++#endif
++
+     if (cur_focus == HeadFocus::LOC) {
+-        sta_settings sta_yaw{2, 0.1f, 58_deg};
++        sta_settings sta_yaw{loc_sweep_w, 0.1f, 58_deg};
+         if (cur_focus != last_focus)
+             time_step = smoothTriAngStartTime(head_pos, sta_yaw);
+         head_pos = {smoothTriAng(time_step, sta_yaw), 15_deg};
+@@ -120,12 +136,9 @@ YawPitch HeadControl::proceed(const MotionCommand& motion_command) {
+         std::lock_guard<std::mutex> lck(ball_detection_mtx);
+         if (last_ball_percept > time - 2_s) {
+             ball_found = true;
+-            // TODO: Rotate the last ball percept based on odometry since we last saw it.
+-            // float cur_ball_yaw = normalizeRotation(
+-            //         ball_pos.yaw -
+-            //         get<Position>(SensorData::instance().getOdometry(last_ball_percept,
+-            //         time)).a);
+-            float cur_ball_yaw = normalizeRotation(ball_pos.yaw);
++            float cur_ball_yaw = (has_ball_world_imu_yaw && cur_imu_yaw)
++                                         ? normalizeRotation(ball_world_imu_yaw - *cur_imu_yaw)
++                                         : normalizeRotation(ball_pos.yaw);
+             float target_yaw =
+                     cur_ball_yaw;  // clamped_linear_interpolation(std::abs(cur_ball_yaw), 0.f,
+                                    //                cur_ball_yaw, 10_deg, 20_deg);
+@@ -134,8 +147,13 @@ YawPitch HeadControl::proceed(const MotionCommand& motion_command) {
+                                                   //               ball_pos.pitch, 10_deg, 20_deg);
+             head_pos.yaw = normalizeRotation(
+                     head_pos.yaw + normalizeRotation(target_yaw - head_pos.yaw) * 40.f / fps);
++#ifdef STUDIO_SIM_CAMERA
++            head_pos.pitch = clamp(head_pos.pitch + (target_pitch - head_pos.pitch) * 60.f / fps,
++                                   10_deg, 42_deg);
++#else
+             head_pos.pitch = clamp(head_pos.pitch + (target_pitch - head_pos.pitch) * 60.f / fps,
+                                    10_deg, 48_deg);
++#endif
+         } else if ((cur_focus == HeadFocus::BALL_GOALIE || cur_focus == HeadFocus::BALL) &&
+                    striker && striker->ball && striker->ball->ball_age_us < 1_s) {
+             ball_found = true;
+@@ -152,7 +170,7 @@ YawPitch HeadControl::proceed(const MotionCommand& motion_command) {
+             head_pos.pitch = clamp(head_pos.pitch + (target_pitch - head_pos.pitch) * 30.f / fps,
+                                    10_deg, 48_deg);
+         } else {
+-            sta_settings sta_yaw{3, 0.1f, 58_deg};
++            sta_settings sta_yaw{ball_sweep_w, 0.1f, 58_deg};
+             if (cur_focus != last_focus || ball_found) {
+                 time_step = smoothTriAngStartTime(head_pos, sta_yaw);
+                 ball_found = false;
+@@ -175,26 +193,46 @@ YawPitch HeadControl::proceed(const MotionCommand& motion_command) {
+             }
+         }
+     } else if (cur_focus == HeadFocus::OBSTACLES) {
+-        sta_settings sta_yaw{2, 0.1f, 0.5f};
++        sta_settings sta_yaw{obs_sweep_w, 0.1f, 0.5f};
+         if (cur_focus != last_focus)
+             time_step = smoothTriAngStartTime(head_pos, sta_yaw);
+         head_pos = {smoothTriAng(time_step, sta_yaw), 15_deg};
+     } else if (cur_focus == HeadFocus::BALL_SEARCH_LEFT) {
+-        sta_settings sta_yaw{3, 0.1f, 30_deg};
+-        sta_settings sta_pitch{6, 0.1f, 19_deg};
++#ifdef STUDIO_SIM_CAMERA
++        sta_settings sta_yaw{search_yaw_w, 0.1f, 30_deg};
++        sta_settings sta_pitch{search_pitch_w, 0.1f, 11_deg};
++        if (cur_focus != last_focus)
++            time_step = smoothTriAngStartTime(YawPitch(head_pos.yaw - .4f, head_pos.pitch - 21_deg),
++                                              sta_yaw, sta_pitch);
++        head_pos = {.4f + smoothTriAng(time_step, sta_yaw),
++                    smoothTriAng(time_step, sta_pitch) + 21_deg};
++#else
++        sta_settings sta_yaw{search_yaw_w, 0.1f, 30_deg};
++        sta_settings sta_pitch{search_pitch_w, 0.1f, 19_deg};
+         if (cur_focus != last_focus)
+             time_step = smoothTriAngStartTime(YawPitch(head_pos.yaw - .4f, head_pos.pitch - 29_deg),
+                                               sta_yaw, sta_pitch);
+         head_pos = {.4f + smoothTriAng(time_step, sta_yaw),
+                     smoothTriAng(time_step, sta_pitch) + 29_deg};
++#endif
+     } else if (cur_focus == HeadFocus::BALL_SEARCH_RIGHT) {
+-        sta_settings sta_yaw{-3, 0.1f, 30_deg};
+-        sta_settings sta_pitch{6, 0.1f, 19_deg};
++#ifdef STUDIO_SIM_CAMERA
++        sta_settings sta_yaw{-search_yaw_w, 0.1f, 30_deg};
++        sta_settings sta_pitch{search_pitch_w, 0.1f, 11_deg};
++        if (cur_focus != last_focus)
++            time_step = smoothTriAngStartTime(YawPitch(head_pos.yaw + .4f, head_pos.pitch - 21_deg),
++                                              sta_yaw, sta_pitch);
++        head_pos = {-.4f + smoothTriAng(time_step, sta_yaw),
++                    smoothTriAng(time_step, sta_pitch) + 21_deg};
++#else
++        sta_settings sta_yaw{-search_yaw_w, 0.1f, 30_deg};
++        sta_settings sta_pitch{search_pitch_w, 0.1f, 19_deg};
+         if (cur_focus != last_focus)
+             time_step = smoothTriAngStartTime(YawPitch(head_pos.yaw + .4f, head_pos.pitch - 29_deg),
+                                               sta_yaw, sta_pitch);
+         head_pos = {-.4f + smoothTriAng(time_step, sta_yaw),
+                     smoothTriAng(time_step, sta_pitch) + 29_deg};
++#endif
+     } else {
+         head_pos = {0, 0};
+     }
+diff --git a/head_control_nao/head_control.h b/head_control_nao/head_control.h
+index 64b7b25..039e8ac 100644
+--- a/head_control_nao/head_control.h
++++ b/head_control_nao/head_control.h
+@@ -35,8 +35,18 @@ public:
+     void updateDetectedBall(const point_2d& ball, YawPitch head_angles, int64_t timestamp_us,
+                             int cx, int cy, int fx, int fy) {
+         std::lock_guard<std::mutex> lck(ball_detection_mtx);
+-        ball_pos = YawPitch{head_angles.yaw - std::atan((ball.x - cx) / fx),
+-                            head_angles.pitch + std::atan((ball.y - cy) / fy)};
++        const float rel_yaw = head_angles.yaw - std::atan((ball.x - cx) / fx);
++        const float pitch = head_angles.pitch + std::atan((ball.y - cy) / fy);
++        ball_pos = YawPitch{rel_yaw, pitch};
++        if (auto hist = imu_joint_history.get_nearest(timestamp_us)) {
++            ball_world_imu_yaw = normalizeRotation((*hist)->imu.rpy[2] + rel_yaw);
++            has_ball_world_imu_yaw = true;
++        } else if (auto latest_imu = imu_joint_states_sub.latest()) {
++            ball_world_imu_yaw = normalizeRotation(latest_imu->imu.rpy[2] + rel_yaw);
++            has_ball_world_imu_yaw = true;
++        } else {
++            has_ball_world_imu_yaw = false;
++        }
+         last_ball_percept = timestamp_us;
+     }
+     static float smoothTriAng(float w, sta_settings s);
+@@ -54,6 +64,8 @@ private:
+     std::mutex ball_detection_mtx;
+     int64_t last_ball_percept = 0;
+     YawPitch ball_pos;
++    float ball_world_imu_yaw = 0.f;
++    bool has_ball_world_imu_yaw = false;
+     HeadFocus last_focus = HeadFocus::NOTHING;
+     int64_t last_time = 0;
+     float time_step = 0;
+diff --git a/localization/localization.cpp b/localization/localization.cpp
+index a2c766f..69edc70 100644
+--- a/localization/localization.cpp
++++ b/localization/localization.cpp
+@@ -8,6 +8,7 @@
+ #include <stl_ext.h>
+ 
+ #include <cmath>
++#include <cstdlib>
+ #include <functional>
+ #include <rerun.hpp>
+ #include <set>
+@@ -106,8 +107,12 @@ void visualize(const vector<Hypothesis>& hypotheses, float head_yaw) {
+ }
+ 
+ bool in_own_half(const Hypothesis& hyp1) {
+-    static Position ownSide(-1, 0, 0);
+-    static Position oppSide(1, 0, 180_deg);
++    static const int own_half_sign = []() {
++        const char* v = std::getenv("HYWK_OWN_HALF");
++        return (v && std::atoi(v) > 0) ? 1 : -1;
++    }();
++    static const Position ownSide(own_half_sign * 1.f, 0.f, own_half_sign < 0 ? 0.f : M_PIf);
++    static const Position oppSide(-own_half_sign * 1.f, 0.f, own_half_sign < 0 ? M_PIf : 0.f);
+     return (hyp1.p - ownSide).weightedNorm(0.25f) < (hyp1.p - oppSide).weightedNorm(0.25f);
+ }
+ 
+@@ -301,6 +306,8 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
+                       hypotheses_point_features.end());
+     hypotheses = merge(hypotheses);
+ 
++    // Debug helper for the simulation (docs/07 P6): what the localizer sees.
++    static const bool debug_loc = getenv("HYWK_DEBUG_LOC") != nullptr;
+     GCState gc_state = gc_state_sub.latest();
+     if (gc_state.state == GameState::Initial || gc_state.state == GameState::Finished ||
+         gc_state.state == GameState::Standby || gc_state.my_team.players[idx].is_penalized) {
+@@ -314,6 +321,21 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
+ 
+     if (initialized) {
+         position.add_relative(odo);
++        if (projected_points.empty() && projected_lines.empty()) {
++            if (++zero_feature_streak >= 8) {
++                had_reset_blackout = true;
++            }
++        } else {
++            zero_feature_streak = 0;
++        }
++    }
++
++    if (debug_loc) {
++        LOG_F(INFO,
++              "loc_in: pts=%zu lines=%zu hyps=%zu init=%d hy=%.2f hp=%.2f odo=(%.3f,%.3f,%.3f) pred=(%.2f,%.2f,%.2f)",
++              projected_points.size(), projected_lines.size(), hypotheses.size(),
++              (int)initialized, cam_pose.head_angles.yaw, cam_pose.head_angles.pitch,
++              odo.x, odo.y, odo.a, position.x, position.y, position.a);
+     }
+ 
+     htwk::log_rerun("soccerfield/localization/hypotheses/", rerun::Clear().with_is_recursive(true));
+@@ -327,23 +349,57 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
+                 break;
+             }
+         }
+-        if (!hyp_for_init) {
+-            if ((hypotheses.size() == 2 ||
+-                 (hypotheses.size() > 2 &&
+-                  hypotheses[0].numFeatures() > hypotheses[2].numFeatures())) &&
+-                (hypotheses[0].point_feature_ids.size() >= 2 ||
+-                 hypotheses[0].point_feature_ids.count(0) > 0 ||
+-                 (hypotheses[0].point_feature_ids.size() == 1 &&
+-                  hypotheses[0].line_ids.size() >= 3) ||
+-                 hypotheses[0].line_ids.size() >= 4)) {
+-                hyp_for_init = in_own_half(hypotheses[0]) ? hypotheses[0] : hypotheses[1];
++        if (!hyp_for_init && hypotheses.size() >= 2) {
++            const bool strong_evidence =
++                    hypotheses[0].point_feature_ids.count(0) > 0 ||
++                    (hypotheses[0].point_feature_ids.size() >= 1 &&
++                     hypotheses[0].line_ids.size() >= 3) ||
++                    (hypotheses[0].point_feature_ids.size() >= 2 &&
++                     hypotheses[0].line_ids.size() >= 1) ||
++                    hypotheses[0].line_ids.size() >= 4;
++            const bool margin_ok =
++                    hypotheses.size() == 2 ||
++                    (hypotheses.size() > 2 &&
++                     hypotheses[0].numFeatures() > hypotheses[2].numFeatures());
++            if (strong_evidence && margin_ok) {
++                const int top_feats = hypotheses[0].numFeatures();
++                // Allow a 1-feature asymmetry from greedy merge() so the mirror
++                // partner in our own half is never skipped in favor of opp half.
++                for (const Hypothesis& hyp : hypotheses) {
++                    if (hyp.numFeatures() < top_feats - 1) {
++                        break;
++                    }
++                    if (in_own_half(hyp)) {
++                        hyp_for_init = hyp;
++                        break;
++                    }
++                }
+             }
+         }
+         if (hyp_for_init) {
+-            position = hyp_for_init->p;
+-            loc_quality = 0.7f;
+-            initialized = true;
+-            good_projection = true;
++            if (init_streak == 0 ||
++                (hyp_for_init->p - init_candidate).weightedNorm(1.0f) >= 0.6f) {
++                init_candidate = hyp_for_init->p;
++                init_streak = 1;
++            } else {
++                init_candidate = hyp_for_init->p;
++                init_streak++;
++            }
++            // Require >= 3 consistent frames (or >= 2 with center circle) before locking.
++            const int needed = (hyp_for_init->point_feature_ids.count(0) > 0) ? 2 : 3;
++            if (init_streak >= needed) {
++                position = hyp_for_init->p;
++                loc_quality = 0.7f;
++                initialized = true;
++                good_projection = true;
++                lost_frames = 0;
++                reloc_streak = 0;
++                init_streak = 0;
++                LOG_F(INFO, "Localization initialized to (%.2f, %.2f, %.2f) feats=%d",
++                      position.x, position.y, position.a, hyp_for_init->numFeatures());
++            }
++        } else {
++            init_streak = 0;
+         }
+         visualize(hypotheses, cam_pose.head_angles.yaw);
+         // Visualizer::instance().commit(vis);
+@@ -352,6 +408,17 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
+     }
+     bool matched = false;
+     erase_if(hypotheses, [this](const Hypothesis& h) {
++#ifdef STUDIO_SIM_CAMERA
++        switch (h.trust) {
++            case Hypothesis::Trust::HIGH:
++                return false;
++            case Hypothesis::Trust::MEDIUM:
++                return loc_quality > 0 && (position - h.p).weightedNorm(2) > 5.f;
++            case Hypothesis::Trust::LOW:
++            default:
++                return loc_quality > 0 && (position - h.p).weightedNorm(2) > 3.f;
++        }
++#else
+         switch (h.trust) {
+             case Hypothesis::Trust::HIGH:
+                 return false;
+@@ -361,20 +428,136 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
+             default:
+                 return loc_quality > 0 && (position - h.p).weightedNorm(4) > 2.f;
+         }
++#endif
+     });
+     if (!hypotheses.empty()) {
+-        // TODO: We should adjust towards the most accurate somewhat close hypothesis instead of
+-        // the hypothesis closest to the current belief, which might be based on a line 4m away.
+-        auto closest = min_element_transformed(
+-                hypotheses, [&](const auto& a) { return (a.p - position).weightedNorm(4); });
+-        // Far away matches influence the position update less than close matches.
+-        float dist_fac = clamped_linear_interpolation(closest->match_dist, 1.f, 0.5f, 2.f, 8.f);
+-        position += {clamp(closest->p.x - position.x, -f, f) * fp * dist_fac,
+-                     clamp(closest->p.y - position.y, -f, f) * fp * dist_fac,
+-                     clamp(normalizeRotation(closest->p.a - position.a), -f_yaw, f_yaw) * fp_yaw *
+-                             dist_fac};
+-        if ((position - closest->p).weightedNorm(0.25f) < 0.75f) {
+-            matched = true;
++        int max_feats = 0;
++        for (const auto& h : hypotheses) {
++            max_feats = std::max(max_feats, h.numFeatures());
++        }
++        std::vector<const Hypothesis*> best_candidates;
++        best_candidates.reserve(hypotheses.size());
++        const int min_keep = (max_feats >= 4) ? (max_feats - 1) : max_feats;
++        for (const auto& h : hypotheses) {
++            if (max_feats < 2 || h.numFeatures() >= min_keep) {
++                best_candidates.push_back(&h);
++            }
++        }
++        if (!best_candidates.empty()) {
++            const Hypothesis* closest = *min_element_transformed(
++                    best_candidates, [&](const Hypothesis* a) {
++                        return (a->p - position).weightedNorm(4);
++                    });
++            if (debug_loc) {
++#ifdef STUDIO_SIM_CAMERA
++                const int log_matched =
++                        (int)((position - closest->p).weightedNorm(0.25f) < 0.75f &&
++                              std::abs(normalizeRotation(position.a - closest->p.a)) < 0.45f);
++#else
++                const int log_matched =
++                        (int)((position - closest->p).weightedNorm(0.25f) < 0.75f);
++#endif
++                LOG_F(INFO,
++                      "loc_upd: max_f=%d cands=%zu closest=(%.2f,%.2f,%.2f) f=%d t=%d md=%.2f matched=%d lost=%d",
++                      max_feats, best_candidates.size(), closest->p.x, closest->p.y, closest->p.a,
++                      closest->numFeatures(), (int)closest->trust, closest->match_dist,
++                      log_matched, lost_frames);
++            }
++#ifdef STUDIO_SIM_CAMERA
++            const bool close_to_pose =
++                    (position - closest->p).weightedNorm(0.25f) < 0.75f &&
++                    std::abs(normalizeRotation(position.a - closest->p.a)) < 0.45f;
++            const bool strong_pull =
++                    closest->trust == Hypothesis::Trust::HIGH && closest->numFeatures() >= 8;
++            if (close_to_pose || strong_pull) {
++                float dist_fac =
++                        clamped_linear_interpolation(closest->match_dist, 1.f, 0.5f, 2.f, 8.f);
++                float gain_xy = strong_pull ? 0.25f : fp;
++                float gain_yaw = strong_pull ? 0.30f : fp_yaw;
++                position += {clamp(closest->p.x - position.x, -f, f) * gain_xy * dist_fac,
++                             clamp(closest->p.y - position.y, -f, f) * gain_xy * dist_fac,
++                             clamp(normalizeRotation(closest->p.a - position.a), -f_yaw, f_yaw) *
++                                     gain_yaw * dist_fac};
++            }
++            constexpr int min_reloc_lost_frames = 25;
++            constexpr int min_reloc_streak = 3;
++            if ((position - closest->p).weightedNorm(0.25f) < 0.75f &&
++                std::abs(normalizeRotation(position.a - closest->p.a)) < 0.45f) {
++                matched = true;
++                had_reset_blackout = false;
++            } else if (lost_frames >= min_reloc_lost_frames &&
++                       closest->trust == Hypothesis::Trust::HIGH && closest->numFeatures() >= 8) {
++#else
++            // Far away matches influence the position update less than close matches.
++            float dist_fac = clamped_linear_interpolation(closest->match_dist, 1.f, 0.5f, 2.f, 8.f);
++            float gain_xy = (closest->trust == Hypothesis::Trust::HIGH && closest->numFeatures() >= 8)
++                                    ? 0.25f
++                                    : fp;
++            float gain_yaw = (closest->trust == Hypothesis::Trust::HIGH && closest->numFeatures() >= 8)
++                                     ? 0.30f
++                                     : fp_yaw;
++            position += {clamp(closest->p.x - position.x, -f, f) * gain_xy * dist_fac,
++                         clamp(closest->p.y - position.y, -f, f) * gain_xy * dist_fac,
++                         clamp(normalizeRotation(closest->p.a - position.a), -f_yaw, f_yaw) *
++                                 gain_yaw * dist_fac};
++            constexpr int min_reloc_lost_frames = 5;
++            constexpr int min_reloc_streak = 3;
++            if ((position - closest->p).weightedNorm(0.25f) < 0.75f) {
++                matched = true;
++                had_reset_blackout = false;
++            } else if (lost_frames >= min_reloc_lost_frames &&
++                       closest->trust == Hypothesis::Trust::HIGH && closest->numFeatures() >= 5) {
++#endif
++                const Hypothesis* reloc_target = closest;
++                bool ambiguous_mirror = false;
++                for (const Hypothesis* cand : best_candidates) {
++                    if (cand != closest &&
++                        (cand->p.point() - closest->p.point()).norm() > 2.5f) {
++                        ambiguous_mirror = true;
++                        break;
++                    }
++                }
++                if (ambiguous_mirror) {
++                    const bool near_current_half =
++                            (closest->p.point() - position.point()).norm() <= 3.5f &&
++                            (closest->p.x * position.x >= -1.0f);
++                    // Allow local same-half lock recovery; only block blind cross-half jumps
++                    // unless a Studio blackout/reset occurred (where own half is preferred).
++                    if (!near_current_half) {
++                        if (had_reset_blackout) {
++                            const Hypothesis* own_half_cand = nullptr;
++                            for (const Hypothesis* cand : best_candidates) {
++                                if (in_own_half(*cand)) {
++                                    own_half_cand = cand;
++                                    break;
++                                }
++                            }
++                            reloc_target = own_half_cand;
++                        } else {
++                            reloc_target = nullptr;
++                        }
++                    }
++                }
++                if (!reloc_target) {
++                    reloc_streak = 0;
++                } else if (reloc_streak == 0 ||
++                           (reloc_target->p - reloc_candidate).weightedNorm(1.0f) >= 0.5f) {
++                    reloc_candidate = reloc_target->p;
++                    reloc_streak = 1;
++                } else {
++                    reloc_candidate = reloc_target->p;
++                    if (++reloc_streak >= min_reloc_streak) {
++                        position = reloc_target->p;
++                        loc_quality = 0.7f;
++                        matched = true;
++                        lost_frames = 0;
++                        reloc_streak = 0;
++                        had_reset_blackout = false;
++                        LOG_F(INFO, "Localization relocalized after lock loss to (%.2f, %.2f, %.2f)",
++                              position.x, position.y, position.a);
++                    }
++                }
++            }
+         }
+     }
+     visualize(hypotheses, cam_pose.head_angles.yaw);
+@@ -383,8 +566,11 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
+     if (matched) {
+         loc_quality = limit01(loc_quality + 1.f / 3.5f);
+         good_projection = true;
++        lost_frames = 0;
++        reloc_streak = 0;
+     } else {
+         loc_quality *= limit01(0.999f - odo.weightedNorm(0.125f) / 128.f);
++        lost_frames++;
+     }
+ 
+     loc_position_channel.publish(LocPosition{.position = position, .quality = loc_quality});
+diff --git a/localization/localization.h b/localization/localization.h
+index a2676d5..c3e5ac4 100644
+--- a/localization/localization.h
++++ b/localization/localization.h
+@@ -185,6 +185,13 @@ private:
+     static constexpr float fp_yaw = 0.15f;
+     int64_t last_image_time = time_us();
+     int64_t last_side_switch = 0;
++    int lost_frames = 0;
++    int reloc_streak = 0;
++    int zero_feature_streak = 0;
++    bool had_reset_blackout = false;
++    htwk::Position reloc_candidate{};
++    int init_streak = 0;
++    htwk::Position init_candidate{};
+     bool too_many_lines = false;
+     bool good_projection = false;
+     PlayerIdx idx;
+diff --git a/main.cpp b/main.cpp
+index 07d3e72..348411f 100644
+--- a/main.cpp
++++ b/main.cpp
+@@ -3,7 +3,9 @@
+ 
+ #include <atomic>
+ #include <boost/filesystem.hpp>
++#include <cmath>
+ #include <boost/program_options.hpp>
++#include <cstdio>
+ #include <cstdlib>
+ #include <fstream>
+ #include <iostream>
+@@ -67,7 +69,9 @@ void visionLoop(TeamIdx team_id, PlayerIdx player_id, const std::string& strateg
+     LOG_F(INFO, "Starting vision loop");
+     htwk::HTWKVision vision_htwk;
+     ThreadPool thread_pool("MainVision");
++#ifndef STUDIO_SIM_CAMERA
+     htwk::OdometerProcessor odometer_processor;
++#endif
+     Localization localization(player_id);
+     BallTracker ball_tracker;
+     htwk::NearObstacleTracker near_obstacle_tracker;
+@@ -78,6 +82,17 @@ void visionLoop(TeamIdx team_id, PlayerIdx player_id, const std::string& strateg
+ 
+     auto image_subscriber = images.create_subscriber();
+     auto opponent_hypotheses_subscriber = opponent_hypotheses_channel.create_subscriber();
++    auto rel_ball_subscriber = rel_ball_channel.create_subscriber();
++
++    // Optional per-frame trace for the closed-loop acceptance (docs/07 P6):
++    // robot pose (localization) and the tracked ball, one JSON object per line.
++    FILE* trace_file = nullptr;
++    if (const char* trace_path = getenv("HYWK_TRACE")) {
++        trace_file = fopen(trace_path, "a");
++        if (trace_file) {
++            LOG_F(INFO, "Writing trace to %s", trace_path);
++        }
++    }
+ 
+     int64_t image_subscriber_time_acc = 0;
+     int64_t vision_htwk_time_acc = 0;
+@@ -96,6 +111,10 @@ void visionLoop(TeamIdx team_id, PlayerIdx player_id, const std::string& strateg
+ 
+         int64_t start_time = time_us();
+         std::shared_ptr<Image> img = image_subscriber.next();
++        if (!running) {
++            // Woken by the shutdown sentinel published in main().
++            break;
++        }
+         int64_t image_available_time = time_us();
+         image_subscriber_time_acc += image_available_time - start_time;
+ 
+@@ -115,6 +134,7 @@ void visionLoop(TeamIdx team_id, PlayerIdx player_id, const std::string& strateg
+                 },
+                 {vision});
+ 
++#ifndef STUDIO_SIM_CAMERA
+         auto odometer = scheduler.addTask(
+                 [&]() {
+                     int64_t start_time = time_us();
+@@ -122,6 +142,7 @@ void visionLoop(TeamIdx team_id, PlayerIdx player_id, const std::string& strateg
+                     odometer_processor_time_acc += time_us() - start_time;
+                 },
+                 {});
++#endif
+ 
+         auto localization_task = scheduler.addTask(
+                 [&]() {
+@@ -176,6 +197,32 @@ void visionLoop(TeamIdx team_id, PlayerIdx player_id, const std::string& strateg
+                 {team_strategy_task});
+         scheduler.run();
+ 
++        if (trace_file) {
++            const htwk::Position robot_pos = localization.getPosition();
++            const auto rel_ball = rel_ball_subscriber.latest();
++            float ball_x = NAN, ball_y = NAN, rel_x = NAN, rel_y = NAN;
++            if (rel_ball.has_value()) {
++                rel_x = rel_ball->pos_rel.x;
++                rel_y = rel_ball->pos_rel.y;
++                const float c = std::cos(robot_pos.a);
++                const float s = std::sin(robot_pos.a);
++                ball_x = robot_pos.x + c * rel_x - s * rel_y;
++                ball_y = robot_pos.y + s * rel_x + c * rel_y;
++            }
++            // NaN is not valid JSON; emit null for "no ball this frame".
++            const bool have_ball = rel_ball.has_value();
++            fprintf(trace_file,
++                    "{\"t_us\":%lld,\"frame\":%llu,\"robot\":[%.4f,%.4f,%.4f],"
++                    "\"ball_rel\":%s,\"ball\":%s}\n",
++                    (long long)img->timestamp_us, (unsigned long long)frame_number, robot_pos.x,
++                    robot_pos.y, robot_pos.a,
++                    have_ball ? (std::string("[") + std::to_string(rel_x) + "," +
++                                 std::to_string(rel_y) + "]").c_str() : "null",
++                    have_ball ? (std::string("[") + std::to_string(ball_x) + "," +
++                                 std::to_string(ball_y) + "]").c_str() : "null");
++            fflush(trace_file);
++        }
++
+         frame_number++;
+ 
+         total_loop_time_acc += time_us() - image_available_time;
+@@ -218,11 +265,34 @@ void visionLoop(TeamIdx team_id, PlayerIdx player_id, const std::string& strateg
+ 
+ void motionLoop(PlayerIdx player_id) {
+     LOG_F(INFO, "Starting motion loop");
+-    MotionConnector motion_connector(player_id);
++    const bool no_motion = []() {
++        const char* v = std::getenv("HYWK_NO_MOTION");
++        return v && std::atoi(v) != 0;
++    }();
++    std::unique_ptr<MotionConnector> motion_connector;
++    if (!no_motion) {
++        motion_connector = std::make_unique<MotionConnector>(player_id);
++    } else {
++        LOG_F(INFO, "Motion loop running in passive mode (HYWK_NO_MOTION=1)");
++    }
++#ifdef STUDIO_SIM_CAMERA
++    htwk::OdometerProcessor odometer_processor;
++    const bool use_sdk_odom = []() {
++        const char* v = std::getenv("HYWK_USE_SDK_ODOM");
++        return !v || std::atoi(v) != 0;
++    }();
++#endif
+     int64_t time = time_us();
+     int64_t missed_loops = 0;
+     while (running) {
+-        motion_connector.proceed();
++        if (motion_connector) {
++            motion_connector->proceed();
++        }
++#ifdef STUDIO_SIM_CAMERA
++        if (!use_sdk_odom) {
++            odometer_processor.proceed();
++        }
++#endif
+         do {
+ #ifdef ROBOT_MODEL_K1
+             time += 5_ms;
+@@ -258,6 +328,16 @@ int main(int argc, char** argv) {
+     // read jersey number from file if possible
+     int jerseyNumber = 2;  // default
+     std::string jerseyNumberFile = "/home/booster/jerseynumber.txt";
++#ifdef SIMULATION_MODE
++    // The simulation container does not have /home/booster; allow overriding
++    // both the file and the number through the environment.
++    if (const char* env_file = getenv("HYWK_JERSEY_FILE")) {
++        jerseyNumberFile = env_file;
++    }
++    if (const char* env_number = getenv("HYWK_JERSEY")) {
++        jerseyNumber = std::atoi(env_number);
++    }
++#endif
+     if (boost::filesystem::exists(jerseyNumberFile)) {
+         std::ifstream jerseyNumberStream(jerseyNumberFile);
+         jerseyNumberStream >> jerseyNumber;  // set jersey number from file
+@@ -315,7 +395,13 @@ int main(int argc, char** argv) {
+     LOG_F(INFO, "Rerun IP: %s", rerun_ip.c_str());
+ 
+     // change this in salvador
++#ifdef SIMULATION_MODE
++    // Booster Studio's football_pitch_K1 is the 14x9 m adult-size field, which
++    // matches getSoccerFieldAdultSize() (docs/07 section 2).
++    SoccerFieldInstance soccerfield = SoccerFieldInstance(getSoccerFieldAdultSize(), 0);
++#else
+     SoccerFieldInstance soccerfield = SoccerFieldInstance(getSoccerFieldAbuDhabi(), 0);
++#endif
+     SoccerField::set_instance(soccerfield);
+     htwk::log_soccer_field();
+ 
+@@ -342,6 +428,22 @@ int main(int argc, char** argv) {
+ 
+     htwk::Sensor sensor;
+ #else
++    // Simulation: AlwaysPlayGC reports Play, the Studio simulation camera reads
++    // frames from the shared-memory bridge, Sensor subscribes to the SDK topics
++    // that booster-physics publishes, and SimMock switches to walking.
++    std::unique_ptr<GCInterface> gc_interface =
++            std::make_unique<AlwaysPlayGC>(team_id, player_id);
++    // Sensor first: Camera::publishFrame needs IMU/head joint states to build
++    // the CamPose, otherwise every frame is dropped with a warning.
++    htwk::Sensor sensor;
++
++    std::unique_ptr<htwk::Camera> camera = htwk::choose_camera();
++    if (!camera) {
++        LOG_F(ERROR, "Failed to create the simulation camera");
++        return 1;
++    }
++    camera->start();
++
+     SimMock sim_mock;
+     sim_mock.start();
+ #endif
+@@ -359,8 +461,16 @@ int main(int argc, char** argv) {
+ 
+     LOG_F(INFO, "Starting shutdown sequence");
+ 
+-    // First stop the camera to prevent threads from blocking on new images
+-    camera->stop();
++    // First stop the camera to prevent threads from blocking on new images.
++    if (camera) {
++        camera->stop();
++    }
++
++    // The vision loop blocks in image_subscriber.next(); with the camera stopped
++    // nothing would ever wake it and join() would hang (part of the original
++    // shutdown bug).  Publish an empty sentinel: the loop checks `running`
++    // right after next() and breaks.
++    images.publish(std::make_shared<Image>());
+ 
+     vision_thread.join();
+     LOG_F(INFO, "Vision thread joined");
+diff --git a/multi_target_tracker/ball_tracker.cpp b/multi_target_tracker/ball_tracker.cpp
+index 75937da..c9dbbb9 100644
+--- a/multi_target_tracker/ball_tracker.cpp
++++ b/multi_target_tracker/ball_tracker.cpp
+@@ -11,7 +11,9 @@
+ #include "point_2d.h"
+ #include "position.h"
+ #include "soccerfield.h"
+-#include "tensorflow/lite/kernels/internal/compatibility.h"
++// NOTE: the TensorFlow Lite internal compatibility header was included here
++// but none of its macros/symbols are used, and it is not part of the x86_64
++// TFLite headers shipped with this repository.
+ #include "vision_pub_sub.h"
+ 
+ BallTracker::BallTracker()
+@@ -73,7 +75,7 @@ void BallTracker::proceed(const Image& img) {
+ 
+     if (ball) {
+         if (auto pBall = CamUtils::project(ball->point(), ball_radius, *img.cam_pose_ptr)) {
+-            if (true /*isValidBall(img, ball->point(), pBall.value())*/) {
++            if (isValidBall(img, ball->point(), pBall.value())) {
+                 percepts.emplace_back(*pBall, ball->prob, std::nullopt, ball->r, ball->point());
+             } else {
+                 LOG_F(INFO, "Ball is invalid");
+@@ -91,7 +93,9 @@ bool BallTracker::isValidBall(const Image& img, point_2d ball, point_2d ball_pos
+         LOG_F(INFO, "Ball is out of image");
+         return true;
+     }
+-    float depth = img.data_depth_m[ball_y * img.WIDTH + ball_x];
++    // Index with the depth raster width, not the colour width: both are 1280
++    // today, but realsense uses 1280x720 colour with a different depth size.
++    float depth = img.data_depth_m[ball_y * img.DEPTH_WIDTH + ball_x];
+ 
+     if (std::isnan(depth)) {
+         return true;
+diff --git a/multi_target_tracker/ball_tracker.h b/multi_target_tracker/ball_tracker.h
+index f662262..2a784bc 100644
+--- a/multi_target_tracker/ball_tracker.h
++++ b/multi_target_tracker/ball_tracker.h
+@@ -23,7 +23,13 @@ private:
+ 
+     static void publishBallCallback(const std::vector<htwk::TrackedObject>& tracked_objects);
+ 
++#ifdef STUDIO_SIM_CAMERA
++    // Require 2 consecutive detections (incConf=0.25 -> 0.50 > 0.40) with p >= 0.50
++    // to reject 1-frame FPs, and keep track alive ~0.8 s across brief missed frames.
++    htwk::MTtracker ball_tracker{1, 0.5f, 0.50f, publishBallCallback, 0.25f, 0.80f};
++#else
+     htwk::MTtracker ball_tracker{1, 0.5f, 0.2f, publishBallCallback};
++#endif
+ 
+     bool isValidBall(const Image& img, point_2d ball, point_2d ball_pos);
+ };
+\ No newline at end of file
+diff --git a/multi_target_tracker/multi_target_tracker.cpp b/multi_target_tracker/multi_target_tracker.cpp
+index d84c566..5435f64 100644
+--- a/multi_target_tracker/multi_target_tracker.cpp
++++ b/multi_target_tracker/multi_target_tracker.cpp
+@@ -8,6 +8,8 @@
+ #include "sensor_pub_sub.h"
+ #include "soccerfield.h"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <iostream>
+ 
+ using namespace std;
+@@ -40,6 +42,11 @@ MTtracker::MTtracker(size_t maxObjects, float smoothing, float minInitialP,
+ void MTtracker::proceed(std::vector<TrackedObject> percepts, int64_t camTime, const Position& p,
+                         float cam_translation_z, bool ready_for_action) {
+     erase_if(percepts, [&p, this](const TrackedObject& o) {
++#ifdef STUDIO_SIM_CAMERA
++        if (o.posRel.norm() < 3.5f) {
++            return false;
++        }
++#endif
+         point_2d abs_pos = LocalizationUtils::relToAbs(o.posRel, p);
+         float outside_field_margin = 0.42f;
+         return !within(abs_pos.x, -SoccerField::length() / 2.f - outside_field_margin,
+@@ -59,12 +66,9 @@ void MTtracker::proceed(std::vector<TrackedObject> percepts, int64_t camTime, co
+ }
+ 
+ bool MTtracker::isValidInitialPercept(const point_2d& imageCoords, float pDetection, int radius) {
+-    // if (pDetection < minInitialP) {
+-    //     return false;
+-    // }
+-    // ignore objects at the border of the image
+-    /*return within(imageCoords.x, radius, cam_width - radius) &&
+-           within(imageCoords.y, radius, cam_height - radius);*/
++    if (maxObjects == 1 && pDetection < minInitialP) {
++        return false;
++    }
+     return true;
+ }
+ 
+@@ -92,12 +96,16 @@ void MTtracker::addPercepts(const std::vector<TrackedObject>& curObjVec, int64_t
+         assigned_old.insert(ids.second);
+     }
+ 
+-    // Decrease confidencde of unmatched objects.
++    // Decrease confidence of unmatched objects based on actual elapsed time.
++    const float decay = (durationInSeconds > 0.f)
++                                ? ((1.f - checkConfidence) / durationInSeconds * last_dt_s)
++                                : decreaseConfidence;
++    const float p_det_decay = std::pow(0.95f, last_dt_s * imagesPerSecond);
+     for (auto& [id, o] : mtList) {
+         if (contains(assigned_old, id))
+             continue;
+-        o.confidence = limit01(o.confidence - decreaseConfidence);
+-        o.pDetection *= 0.95f;
++        o.confidence = limit01(o.confidence - decay);
++        o.pDetection *= p_det_decay;
+     }
+     // Add new percepts.
+     for (size_t i = 0; i < curObjVec.size(); i++) {
+@@ -222,6 +230,9 @@ inline point_2d averageVelocity(std::list<htwk::TrackedObject::PositionTime> his
+ }
+ 
+ void MTtracker::proceedFrame(const int64_t& camTime) {
++    float raw_dt = (camTime - lastCamTime) / 1000000.f;
++    float dt_clamped = std::clamp(raw_dt, 0.f, 1.f);
++    last_dt_s = (dt_clamped > 0.f) ? dt_clamped : (1.f / imagesPerSecond);
+     Position odo;
+     if (std::shared_ptr<Image> img = image_subscriber.latest()) {
+         odo = htwk::deltaOdoRelative(img->last_image_time, img->timestamp_us);
+@@ -242,6 +253,15 @@ void MTtracker::proceedFrame(const int64_t& camTime) {
+         float timeDelta = (camTime - lastCamTime) / 1000000.f;
+         point_2d velocity = averageVelocity(o.posHistory, minTime, maxTime);
+ 
++#ifdef STUDIO_SIM_CAMERA
++        // 9 FPS ground projections of a stationary ball jitter; extrapolating velocity
++        // when unobserved flings phantom tracks across the field.
++        if (norm(velocity) > 3.f) {
++            velocity = point_2d{0.f, 0.f};
++        } else {
++            o.velocity = velocity;
++        }
++#else
+         // Reset the expected movement if it is > 20 m/s
+         if (norm(velocity) > 20.f)
+             velocity = point_2d{0.f, 0.f};
+@@ -249,6 +269,7 @@ void MTtracker::proceedFrame(const int64_t& camTime) {
+             o.posRel += velocity * timeDelta;
+             o.velocity = velocity;
+         }
++#endif
+ 
+         o.posRel = addOdometry(o.posRel, odo);
+         for (auto& pos : o.posHistory) {
+@@ -272,9 +293,12 @@ void MTtracker::updateReadyForAction(bool ready_for_action) {
+ }
+ 
+ void MTtracker::updateResults() {
+-    std::multimap<float /*pDetection*/, int /*id*/> sorted;
+-    for (const auto& [id, o] : mtList)
+-        sorted.emplace(o.pDetection, id);
++    std::multimap<float /*score*/, int /*id*/> sorted;
++    for (const auto& [id, o] : mtList) {
++        // Prefer tracks observed on the current frame over stale predicted ones.
++        float score = (o.age_us == 0 ? 10.0f : 0.0f) + o.pDetection;
++        sorted.emplace(score, id);
++    }
+ 
+     std::vector<TrackedObject> resultVec;
+     for (auto it = sorted.rbegin(); it != sorted.rend(); it++) {
+diff --git a/multi_target_tracker/multi_target_tracker.h b/multi_target_tracker/multi_target_tracker.h
+index a875981..a5a3e82 100644
+--- a/multi_target_tracker/multi_target_tracker.h
++++ b/multi_target_tracker/multi_target_tracker.h
+@@ -53,6 +53,7 @@ private:
+     const float durationInSeconds;
+     const float decreaseConfidence;
+     const float minInitialP;
++    float last_dt_s = 1.f / imagesPerSecond;
+ 
+     std::map<int /*id*/, TrackedObject> mtList;
+     int next_id = 0;
+diff --git a/odometer/odometer_processor.cpp b/odometer/odometer_processor.cpp
+index 2e22fed..6956730 100644
+--- a/odometer/odometer_processor.cpp
++++ b/odometer/odometer_processor.cpp
+@@ -3,12 +3,25 @@
+ #include <logging.h>
+ #include <robot_time.h>
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <cmath>
++#include <cstdlib>
+ #include <rerun.hpp>
+ 
+ namespace htwk {
+ 
++namespace {
++
++float env_or_default(const char* name, float fallback) {
++    if (const char* v = std::getenv(name); v && *v) {
++        return std::strtof(v, nullptr);
++    }
++    return fallback;
++}
++
++}  // namespace
++
+ OdometerProcessor::OdometerProcessor() {
+     // Constructor - initialize default values
+ }
+@@ -29,7 +42,7 @@ void OdometerProcessor::proceed() {
+         // Calculate actual time difference in seconds
+         auto time_diff = std::chrono::duration_cast<std::chrono::microseconds>(current_time -
+                                                                                last_time_point);
+-        actual_dt = time_diff.count() / 1000000.0f;
++        actual_dt = std::clamp(time_diff.count() / 1000000.0f, 0.0f, 0.1f);
+     } else {
+         first_call = false;
+     }
+@@ -42,14 +55,15 @@ void OdometerProcessor::proceed() {
+         last_yaw_init = true;
+     }
+ 
+-    // Calculate normalized yaw difference
+-    // we don´t track the yaw_diff here because it is to slow to be tracked here
+-    // float yaw_diff = calculateYawDiff(imu_joint_states->imu.rpy[2]);
+-
+-    // Update last_yaw for next iteration
+-    // last_yaw = imu_joint_states->imu.rpy[2];
+-
++#ifdef STUDIO_SIM_CAMERA
++    // Single-writer path: compute yaw_diff here so we never collide on the same
++    // microsecond key in odometer_history with Sensor::odoHandler_from_imu.
++    float yaw_diff = calculateYawDiff(imu_joint_states->imu.rpy[2]);
++    last_yaw = imu_joint_states->imu.rpy[2];
++    processMotionCommand(motion_command, yaw_diff, actual_dt);
++#else
+     processMotionCommand(motion_command, 0, actual_dt);
++#endif
+ }
+ 
+ float OdometerProcessor::calculateYawDiff(float current_yaw) {
+@@ -67,12 +81,28 @@ float OdometerProcessor::calculateYawDiff(float current_yaw) {
+ }
+ 
+ void OdometerProcessor::processMotionCommand(MotionCommand mc, float yaw_diff, float actual_dt) {
++#ifdef STUDIO_SIM_CAMERA
++    static const float vx_scale = env_or_default("HYWK_ODO_VX_SCALE", 1.5f);
++    static const float vy_scale = env_or_default("HYWK_ODO_VY_SCALE", 1.0f);
++    static const float max_ax = env_or_default("HYWK_ODO_AX", ax);
++    static const float max_ay = env_or_default("HYWK_ODO_AY", ay);
++    static const float max_decel_x = env_or_default("HYWK_ODO_DECEL_X", decel_x);
++    static const float max_decel_y = env_or_default("HYWK_ODO_DECEL_Y", decel_y);
++#else
++    constexpr float vx_scale = 1.0f;
++    constexpr float vy_scale = 1.0f;
++    constexpr float max_ax = ax;
++    constexpr float max_ay = ay;
++    constexpr float max_decel_x = decel_x;
++    constexpr float max_decel_y = decel_y;
++#endif
++
+     if (mc.type == MotionCommand::Type::WALK) {
+         auto wr = mc.walk_request;
+ 
+         // Apply speed limits to target velocities: max 1.5 m/s for x, max 1.2 m/s for y
+-        float target_vx = std::clamp(wr.dx, -1.5f, 1.5f);
+-        float target_vy = std::clamp(wr.dy, -1.2f, 1.2f);
++        float target_vx = std::clamp(wr.dx * vx_scale, -1.5f, 1.5f);
++        float target_vy = std::clamp(wr.dy * vy_scale, -1.2f, 1.2f);
+ 
+         // Calculate velocity differences
+         float vel_diff_x = target_vx - current_vx;
+@@ -85,8 +115,8 @@ void OdometerProcessor::processMotionCommand(MotionCommand mc, float yaw_diff, f
+                               (current_vy != 0 && (current_vy * vel_diff_y < 0));
+ 
+         // Apply acceleration limits to velocity changes
+-        float max_vel_change_x = (decelerating_x ? decel_x : ax) * actual_dt;
+-        float max_vel_change_y = (decelerating_y ? decel_y : ay) * actual_dt;
++        float max_vel_change_x = (decelerating_x ? max_decel_x : max_ax) * actual_dt;
++        float max_vel_change_y = (decelerating_y ? max_decel_y : max_ay) * actual_dt;
+ 
+         // Clamp velocity changes to acceleration limits
+         float vel_change_x = std::clamp(vel_diff_x, -max_vel_change_x, max_vel_change_x);
+@@ -100,11 +130,16 @@ void OdometerProcessor::processMotionCommand(MotionCommand mc, float yaw_diff, f
+         float dx = current_vx * actual_dt;
+         float dy = current_vy * actual_dt;
+ 
+-        if (odometer_history.size() > 300) {
+-            odometer_history.clear_last_n(30);
++        if (odometer_history.size() > 2000) {
++            odometer_history.clear_last_n(100);
+         }
+         odometer_history.put(time_us(), Odometer{dx, dy, yaw_diff});
+     } else {
++        current_vx = 0.0f;
++        current_vy = 0.0f;
++        if (odometer_history.size() > 2000) {
++            odometer_history.clear_last_n(100);
++        }
+         odometer_history.put(time_us(), Odometer{0.f, 0.f, yaw_diff});
+     }
+ }
+diff --git a/odometer/odometer_processor.h b/odometer/odometer_processor.h
+index 21e586f..1fe2a1c 100644
+--- a/odometer/odometer_processor.h
++++ b/odometer/odometer_processor.h
+@@ -60,10 +60,17 @@ private:
+ 
+     // Configuration
+     static constexpr float dt = 1.f / 50.f;  // 50 FPS (fallback value)
++#ifdef STUDIO_SIM_CAMERA
++    static constexpr float ax = 2.0f;
++    static constexpr float ay = 2.0f;
++    static constexpr float decel_x = 2.5f;
++    static constexpr float decel_y = 2.5f;
++#else
+     static constexpr float ax = .3f;         // acceleration x (m/s^2)
+     static constexpr float ay = .3f;         // acceleration y (m/s^2)
+     static constexpr float decel_x = .8f;    // deceleration x (m/s^2) - faster than acceleration
+     static constexpr float decel_y = .8f;    // deceleration y (m/s^2) - faster than acceleration
++#endif
+ };
+ 
+ }  // namespace htwk
+\ No newline at end of file
+diff --git a/parameter_tuner/parameter_tuner.cpp b/parameter_tuner/parameter_tuner.cpp
+index cd7955e..7e72f3b 100644
+--- a/parameter_tuner/parameter_tuner.cpp
++++ b/parameter_tuner/parameter_tuner.cpp
+@@ -54,8 +54,10 @@ ParameterTuner::ParameterTuner(int port) {
+ ParameterTuner::~ParameterTuner() {
+     running = false;
+ 
+-    // Close the server socket to unblock accept() call
++    // Close the server socket to unblock accept() call.  close() alone does
++    // not wake a thread blocked in accept() on Linux; shutdown() does.
+     if (server_socket >= 0) {
++        shutdown(server_socket, SHUT_RDWR);
+         close(server_socket);
+         server_socket = -1;
+     }
+diff --git a/sensor/pub_sub/sensor_pub_sub.cpp b/sensor/pub_sub/sensor_pub_sub.cpp
+index 86ef86d..63f5c01 100644
+--- a/sensor/pub_sub/sensor_pub_sub.cpp
++++ b/sensor/pub_sub/sensor_pub_sub.cpp
+@@ -7,6 +7,7 @@ namespace htwk {
+ Channel<std::shared_ptr<IMUJointState>> imu_joint_states_channel;
+ Channel<std::shared_ptr<Odometer>> odometer_channel;
+ MapStore<int64_t, Odometer> odometer_history;
++MapStore<int64_t, std::shared_ptr<IMUJointState>> imu_joint_history;
+ Channel<FallDownState> fallen_channel;
+ 
+ Position getRelativePosition(Odometer first, Odometer second) {
+@@ -52,6 +53,12 @@ Position deltaOdoRelativeWorld(int64_t from_time_us, int64_t to_time_us) {
+ }
+ 
+ Position deltaOdoRelativeFrame(int64_t from_time_us, int64_t to_time_us) {
++    // Guard against inverted intervals.  `to_time_us < from_time_us` used to
++    // run the loop below past end() (UB, observed as a spun-up vision thread in
++    // the simulation).
++    if (from_time_us >= to_time_us) {
++        return Position{0, 0, 0};
++    }
+     std::map<int64_t, Odometer> all_odometer = odometer_history.get_all();
+     auto it_first = all_odometer.lower_bound(from_time_us);
+     auto it_last = all_odometer.lower_bound(to_time_us);
+@@ -61,11 +68,15 @@ Position deltaOdoRelativeFrame(int64_t from_time_us, int64_t to_time_us) {
+         return Position{0, 0, 0};
+     }
+     if (it_first == all_odometer.end()) {
+-        LOG_S(ERROR) << "Odometerstore to young. Could not find odometer entries for timestamps: from " << from_time_us
+-                     << " to " << to_time_us << " size of all_odometer: " << all_odometer.size();
++        static int64_t last_young_log_us = 0;
++        if (from_time_us - last_young_log_us > 1'000'000) {
++            last_young_log_us = from_time_us;
++            LOG_S(ERROR) << "Odometerstore to young. Could not find odometer entries for timestamps: from " << from_time_us
++                         << " to " << to_time_us << " size of all_odometer: " << all_odometer.size();
+ 
+-        LOG_S(ERROR) << "Lowest key in all_odometer: " << all_odometer.begin()->first
++            LOG_S(ERROR) << "Lowest key in all_odometer: " << all_odometer.begin()->first
+                          << ", highest key in all_odometer: " << all_odometer.rbegin()->first;
++        }
+ 
+         return Position{0, 0, 0};
+     }
+@@ -77,8 +88,16 @@ Position deltaOdoRelativeFrame(int64_t from_time_us, int64_t to_time_us) {
+ 
+     }
+ 
+-    for (auto it = it_first; it != it_last; it++) {
+-        odo.add_relative(Position{it->second.x, it->second.y, it->second.theta});   
++    int64_t iterations = 0;
++    for (auto it = it_first; it != it_last; ++it) {
++        odo.add_relative(Position{it->second.x, it->second.y, it->second.theta});
++        // The map is capped at ~2000 entries; anything beyond that means the
++        // interval is bogus.  Bail out instead of spinning.
++        if (++iterations > 100000) {
++            LOG_S(ERROR) << "deltaOdoRelativeFrame bailing out after " << iterations
++                         << " entries (from " << from_time_us << " to " << to_time_us << ")";
++            break;
++        }
+     }
+     return odo;
+ }
+diff --git a/sensor/pub_sub/sensor_pub_sub.h b/sensor/pub_sub/sensor_pub_sub.h
+index fa4981a..7a81509 100644
+--- a/sensor/pub_sub/sensor_pub_sub.h
++++ b/sensor/pub_sub/sensor_pub_sub.h
+@@ -18,6 +18,7 @@ extern Channel<std::shared_ptr<Odometer>> odometer_channel;
+ 
+ // TODO: Make sure this doesn't grow unbounded!
+ extern MapStore<int64_t /* time_us*/, Odometer> odometer_history;
++extern MapStore<int64_t /* time_us*/, std::shared_ptr<IMUJointState>> imu_joint_history;
+ 
+ Position deltaOdoRelativeWorld(int64_t from_time_us, int64_t to_time_us);
+ Position deltaOdoRelativeFrame(int64_t from_time_us, int64_t to_time_us);
+diff --git a/sensor/sensor.cpp b/sensor/sensor.cpp
+index bf24d3b..b527171 100644
+--- a/sensor/sensor.cpp
++++ b/sensor/sensor.cpp
+@@ -1,5 +1,7 @@
+ #include "sensor.h"
+ 
++#include <atomic>
++
+ #include <booster/idl/b1/LowCmd.h>
+ #include <booster/idl/b1/LowState.h>
+ #include <booster/idl/b1/MotorCmd.h>
+@@ -50,7 +52,38 @@ void Sensor::odoHandler(const void* msg) {
+     odometer_state.theta = odom_msg->theta();
+     odometer_state.timestamp_system_us = time;
+ 
++#ifdef STUDIO_SIM_CAMERA
++    std::lock_guard<std::mutex> lock(odo_mtx_);
++    if (!has_last_sdk_odom_) {
++        last_sdk_odom_ = odometer_state;
++        has_last_sdk_odom_ = true;
++        if (has_latest_imu_yaw_) {
++            last_odo_yaw = latest_imu_yaw_;
++            has_last_odo_yaw_ = true;
++        }
++        return;
++    }
++
++    Position rel = getRelativePosition(last_sdk_odom_, odometer_state);
++    last_sdk_odom_ = odometer_state;
++
++    // Reject single-step jumps (e.g. booster-motion ChangeMode frame resets).
++    if (std::hypot(rel.x, rel.y) > 0.2f) {
++        return;
++    }
++
++    float yaw_diff = rel.a;
++    if (has_latest_imu_yaw_) {
++        if (has_last_odo_yaw_) {
++            yaw_diff = normalizeRotation(latest_imu_yaw_ - last_odo_yaw);
++        }
++        last_odo_yaw = latest_imu_yaw_;
++        has_last_odo_yaw_ = true;
++    }
++    odometer_history.put(time, Odometer{rel.x, rel.y, yaw_diff});
++#else
+     odometer_history.put(time, Odometer{odometer_state.x, odometer_state.y, odometer_state.theta});
++#endif
+     // clear all that is older then 2 seconds
+     if (odometer_history.size() > 2000) {
+         odometer_history.clear_last_n(100);
+@@ -70,17 +103,29 @@ void Sensor::lowHandler(const void* msg) {
+     imu_joint_state.imu.acc[1] = low_state_msg->imu_state().acc()[1];
+     imu_joint_state.imu.acc[2] = low_state_msg->imu_state().acc()[2];
+ 
+-    // serial
++    // serial / parallel motor arrays.  The simulation publishes fewer entries
++    // than the real K1 (and may only fill one of the two arrays), so never read
++    // past the message: an out-of-range MotorState::q() segfaulted the firmware.
++    const auto& serial = low_state_msg->motor_state_serial();
++    const auto& parallel = low_state_msg->motor_state_parallel();
++    static std::atomic<int> logged_sizes{0};
++    if (logged_sizes.exchange(1) == 0) {
++        LOG_F(INFO, "low_state motor arrays: serial=%zu parallel=%zu (joint_cnt=%d)",
++              serial.size(), parallel.size(), joint_cnt);
++    }
+     for (int i = 0; i < joint_cnt; ++i) {
+-        imu_joint_state.parallel[i].q = low_state_msg->motor_state_parallel()[i].q();
+-        imu_joint_state.parallel[i].dq = low_state_msg->motor_state_parallel()[i].dq();
+-        imu_joint_state.parallel[i].ddq = low_state_msg->motor_state_parallel()[i].ddq();
+-        imu_joint_state.parallel[i].tau_est = low_state_msg->motor_state_parallel()[i].tau_est();
+-
+-        imu_joint_state.serial[i].q = low_state_msg->motor_state_serial()[i].q();
+-        imu_joint_state.serial[i].dq = low_state_msg->motor_state_serial()[i].dq();
+-        imu_joint_state.serial[i].ddq = low_state_msg->motor_state_serial()[i].ddq();
+-        imu_joint_state.serial[i].tau_est = low_state_msg->motor_state_serial()[i].tau_est();
++        if (i < static_cast<int>(parallel.size())) {
++            imu_joint_state.parallel[i].q = parallel[i].q();
++            imu_joint_state.parallel[i].dq = parallel[i].dq();
++            imu_joint_state.parallel[i].ddq = parallel[i].ddq();
++            imu_joint_state.parallel[i].tau_est = parallel[i].tau_est();
++        }
++        if (i < static_cast<int>(serial.size())) {
++            imu_joint_state.serial[i].q = serial[i].q();
++            imu_joint_state.serial[i].dq = serial[i].dq();
++            imu_joint_state.serial[i].ddq = serial[i].ddq();
++            imu_joint_state.serial[i].tau_est = serial[i].tau_est();
++        }
+     }
+     /*auto gyro_arrows = rerun::Arrows3D::from_vectors({
+                
+@@ -91,9 +136,23 @@ void Sensor::lowHandler(const void* msg) {
+                                .with_origins({{0, 0, 0}, {0, 0, 0}, {0, 0, 0}});*/
+     // log raw IMU data
+     LOG_F(OFFLINE, "imu_joint: %.*s", (int)sizeof(imu_joint_state), (const char*)&imu_joint_state);
+-    imu_joint_states_channel.publish(std::make_shared<IMUJointState>(imu_joint_state));
++    auto imu_joint_ptr = std::make_shared<IMUJointState>(imu_joint_state);
++    imu_joint_history.put(time_us(), imu_joint_ptr);
++    if (imu_joint_history.size() > 1000) {
++        imu_joint_history.clear_last_n(200);
++    }
++    imu_joint_states_channel.publish(imu_joint_ptr);
+ 
++#ifdef STUDIO_SIM_CAMERA
++    if (use_sdk_odom_) {
++        std::lock_guard<std::mutex> lock(odo_mtx_);
++        latest_imu_yaw_ = imu_joint_state.imu.rpy[2];
++        has_latest_imu_yaw_ = true;
++    }
++    // Otherwise OdometerProcessor in motionLoop is the single writer to odometer_history.
++#else
+     odoHandler_from_imu(imu_joint_state);
++#endif
+     update_fall_down_state(imu_joint_state);
+ };
+ 
+@@ -166,6 +225,21 @@ Sensor::Sensor() {
+             std::make_unique<booster::robot::ChannelSubscriber<booster_interface::msg::LowState>>(
+                     booster::robot::b1::kTopicLowState, std::bind_front(&Sensor::lowHandler, this));
+     channel_subscriber_low->InitChannel();
++#ifdef STUDIO_SIM_CAMERA
++    const char* sdk_odo_env = std::getenv("HYWK_USE_SDK_ODOM");
++    // Default ON in Booster Studio simulation: booster-motion's RL odometer
++    // matches MuJoCo body velocity within ~2%, whereas open-loop WalkRequest
++    // integration drifts >2x during acceleration/turning.
++    if (!sdk_odo_env || std::atoi(sdk_odo_env) != 0) {
++        use_sdk_odom_ = true;
++        channel_subscriber_odo =
++                std::make_unique<booster::robot::ChannelSubscriber<booster_interface::msg::Odometer>>(
++                        booster::robot::b1::kTopicOdometerState,
++                        std::bind_front(&Sensor::odoHandler, this));
++        channel_subscriber_odo->InitChannel();
++        LOG_F(INFO, "Sensor: using differential SDK odometer (rt/odometer_state)");
++    }
++#else
+     /* enable if you take the booster odometer as source
+     channel_subscriber_odo =
+             std::make_unique<booster::robot::ChannelSubscriber<booster_interface::msg::Odometer>>(
+@@ -173,6 +247,7 @@ Sensor::Sensor() {
+                     std::bind_front(&Sensor::odoHandler, this));
+     channel_subscriber_odo->InitChannel();
+      */
++#endif
+ 
+     channel_subscriber_fall_down = std::make_unique<
+             booster::robot::ChannelSubscriber<booster_interface::msg::FallDownState>>(
+@@ -184,8 +259,16 @@ Sensor::Sensor() {
+ }
+ 
+ Sensor::~Sensor() {
+-    channel_subscriber_low->CloseChannel();
+-    channel_subscriber_odo->CloseChannel();
+-    channel_subscriber_fall_down->CloseChannel();
++    if (channel_subscriber_low) {
++        channel_subscriber_low->CloseChannel();
++    }
++    // Only created when the SDK odometer is used as source (see constructor);
++    // dereferencing it unconditionally crashed on shutdown.
++    if (channel_subscriber_odo) {
++        channel_subscriber_odo->CloseChannel();
++    }
++    if (channel_subscriber_fall_down) {
++        channel_subscriber_fall_down->CloseChannel();
++    }
+ }
+ }  // namespace htwk
+diff --git a/sensor/sensor.h b/sensor/sensor.h
+index 05de4fd..5e0e350 100644
+--- a/sensor/sensor.h
++++ b/sensor/sensor.h
+@@ -5,6 +5,8 @@
+ 
+ #include <booster/robot/channel/channel_subscriber.hpp>
+ 
++#include <mutex>
++
+ #include "sensor_pub_sub.h"
+ 
+ namespace htwk {
+@@ -17,6 +19,13 @@ public:
+ private:
+     void odoHandler_from_imu(const IMUJointState& imu_joint_state);
+     float last_odo_yaw = 0.0f;
++    bool has_last_odo_yaw_ = false;
++    std::mutex odo_mtx_;
++    float latest_imu_yaw_ = 0.0f;
++    bool has_latest_imu_yaw_ = false;
++    bool has_last_sdk_odom_ = false;
++    Odometer last_sdk_odom_{};
++    bool use_sdk_odom_ = false;
+ 
+     void odoHandler(const void *msg);
+     void lowHandler(const void *msg);
+diff --git a/sim_mock/CMakeLists.txt b/sim_mock/CMakeLists.txt
+index 3a8c4f1..cc47255 100644
+--- a/sim_mock/CMakeLists.txt
++++ b/sim_mock/CMakeLists.txt
+@@ -2,5 +2,13 @@ add_library(sim_mock STATIC sim_mock.cpp)
+ 
+ target_include_directories(sim_mock PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+ 
+-#install(TARGETS sim_mock)
++target_link_libraries(sim_mock PUBLIC
++    booster_robotics_sdk
++    fluxlog
++    loguru
++    time
++)
++
++target_compile_features(sim_mock PRIVATE cxx_std_20)
+ 
++#install(TARGETS sim_mock)
+diff --git a/sim_mock/sim_mock.cpp b/sim_mock/sim_mock.cpp
+index c7c15ee..1eb8d91 100644
+--- a/sim_mock/sim_mock.cpp
++++ b/sim_mock/sim_mock.cpp
+@@ -1,6 +1,65 @@
+ #include "sim_mock.h"
+ 
+-void SimMock::start() {
+-  
++#include <booster/idl/b1/LowState.h>
++#include <booster/robot/b1/b1_api_const.hpp>
++#include <booster/robot/b1/b1_loco_client.hpp>
++#include <booster/robot/channel/channel_subscriber.hpp>
++
++#include <atomic>
++#include <chrono>
++#include <thread>
++
++#include "logging.h"
++
++namespace {
++
++std::atomic<int> g_low_state_msgs{0};
++
++void low_state_counter(const void* /*msg*/) {
++    g_low_state_msgs.fetch_add(1, std::memory_order_relaxed);
+ }
+ 
++}  // namespace
++
++void SimMock::start() {
++    LOG_F(INFO, "SimMock: waiting for rt/low_state from booster-physics");
++
++    booster::robot::ChannelSubscriber<booster_interface::msg::LowState> low_state_sub(
++            booster::robot::b1::kTopicLowState, &low_state_counter);
++    low_state_sub.InitChannel();
++
++    // booster-physics needs a moment after the container starts.  20 s is
++    // generous; the renderer/physics typically come up in ~5 s.
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
++    while (std::chrono::steady_clock::now() < deadline) {
++        if (g_low_state_msgs.load(std::memory_order_relaxed) > 0)
++            break;
++        std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    }
++
++    if (g_low_state_msgs.load(std::memory_order_relaxed) == 0) {
++        LOG_F(ERROR, "SimMock: no rt/low_state after 20 s - is booster-physics running?");
++        low_state_sub.CloseChannel();
++        return;
++    }
++
++    LOG_F(INFO, "SimMock: rt/low_state alive (%d msgs), switching to walking mode",
++          g_low_state_msgs.load(std::memory_order_relaxed));
++
++    booster::robot::b1::B1LocoClient client;
++    client.Init();
++    if (!client.WaitForService(5000)) {
++        LOG_F(ERROR, "SimMock: locomotion RPC service not available");
++        low_state_sub.CloseChannel();
++        return;
++    }
++
++    const int32_t ret = client.ChangeMode(booster::robot::RobotMode::kWalking);
++    if (ret != 0) {
++        LOG_F(ERROR, "SimMock: ChangeMode(kWalking) failed with status %d", ret);
++    } else {
++        LOG_F(INFO, "SimMock: ChangeMode(kWalking) succeeded");
++    }
++
++    low_state_sub.CloseChannel();
++}
+diff --git a/sim_mock/sim_mock.h b/sim_mock/sim_mock.h
+index 754d7ed..5d46d24 100644
+--- a/sim_mock/sim_mock.h
++++ b/sim_mock/sim_mock.h
+@@ -1,9 +1,15 @@
+ #pragma once
+ 
++/**
++ * Simulation entry point.
++ *
++ * In simulation mode the firmware has no real game controller handshake and no
++ * robot that is already walking: AlwaysPlayGC reports Play, and the virtual K1
++ * starts in kPrepare.  SimMock waits until rt/low_state is flowing and then
++ * asks booster-motion (running with -mode sim in the Studio container) to
++ * switch to walking, which is what the competition agents expect.
++ */
+ class SimMock {
+-
+ public:
+-
+-  void start();
+-  
++    void start();
+ };
+diff --git a/sim_toolchains.cmake b/sim_toolchains.cmake
+index 2881b60..edaf15c 100644
+--- a/sim_toolchains.cmake
++++ b/sim_toolchains.cmake
+@@ -1,93 +1,49 @@
++# Native x86_64 build profile for the Booster Studio simulation.
++#
++# The original file described the aarch64 cross toolchain that shipped in the
++# team's private build image (/l4t/targetfs, aarch64 gcc).  The simulation
++# build runs natively on x86_64 inside the `hywk-sim-build` image, so the
++# cross-compilation settings are replaced by a plain native profile that points
++# CMake at /opt/hywk-sysroot (Boost, loguru, rerun, ONNX Runtime, TFLite,
++# Booster SDK and SIMDe).
++
+ set(CMAKE_SYSTEM_NAME Linux)
+ set(CMAKE_SYSTEM_PROCESSOR x86_64)
+ 
+-# Force CMake to use the host's make and git, not the target's
+-set(CMAKE_MAKE_PROGRAM "/usr/bin/make" CACHE FILEPATH "Path to the make program" FORCE)
+-set(GIT_EXECUTABLE "/usr/bin/git" CACHE FILEPATH "Path to the git program" FORCE)
+-set(PKG_CONFIG_EXECUTABLE "/usr/bin/pkg-config" CACHE FILEPATH "Path to the pkg-config program" FORCE)
+-
+-# Set the cross compiler paths based on Nvidia's documentation
+-set(TOOLCHAIN_PATH "")
+-#set(CROSS_COMPILE_PREFIX aarch64-buildroot-linux-gnu)
+-set(THIRD_PARTY_DIR /workspace/third_party)
++set(HYWK_SYSROOT "/opt/hywk-sysroot" CACHE PATH "Firmware dependency sysroot")
+ 
+-# Force use of the cross-compilers
+ set(CMAKE_C_COMPILER /usr/bin/gcc)
+ set(CMAKE_CXX_COMPILER /usr/bin/g++)
+ set(CMAKE_ASM_COMPILER /usr/bin/gcc)
+ 
+-# Set the sysroot and include paths
+-#set(COMPILER_SYSROOT ${TOOLCHAIN_PATH}/${CROSS_COMPILE_PREFIX}/sysroot)
+-set(TARGET_FS /l4t/targetfs)
+-
+-# Add compiler and linker search paths
+-set(TARGET_LIB_PATH /usr/lib)
+-set(TARGET_ARCH_LIB_PATH /usr/lib/x86_64-linux-gnu)
+-set(COMPILER_LIB_PATH /usr/lib)
+-
+-# Explicitly set include and library paths for find_* commands
+-set(CMAKE_INCLUDE_PATH /usr/include /usr/include/amd64-linux-gnu)
+-set(CMAKE_LIBRARY_PATH ${TARGET_ARCH_LIB_PATH} ${TARGET_LIB_PATH} ${COMPILER_LIB_PATH})
+-
+-# Set flags to override the compiler's default include directories
+-#set(INCLUDE_FLAGS "\
+-#-isystem ${TOOLCHAIN_PATH}/${CROSS_COMPILE_PREFIX}/include/c++/11.3.0 \
+-#-isystem ${TOOLCHAIN_PATH}/${CROSS_COMPILE_PREFIX}/include/c++/11.3.0/${CROSS_COMPILE_PREFIX} \
+-#-isystem ${TOOLCHAIN_PATH}/${CROSS_COMPILE_PREFIX}/include/c++/11.3.0/backward \
+-#-isystem ${TOOLCHAIN_PATH}/lib/gcc/${CROSS_COMPILE_PREFIX}/11.3.0/include \
+-#-isystem ${COMPILER_SYSROOT}/usr/include \
+-#-isystem ${TARGET_FS}/usr/include \
+-#-isystem ${TARGET_FS}/usr/include/aarch64-linux-gnu \
+-#")
+-
+-# Set linker flags to include all necessary startup files and library paths
+-# The order of the library paths is important
+-set(LINKER_FLAGS "\
+--L${TARGET_ARCH_LIB_PATH} \
+--L${TARGET_LIB_PATH} \
+--L${COMPILER_LIB_PATH} \
+--L${THIRD_PARTY_DIR}/lib \
+--B${TARGET_ARCH_LIB_PATH} \
+--B${TARGET_LIB_PATH} \
+--B${COMPILER_LIB_PATH} \
+--Wl,-rpath-link,${TARGET_ARCH_LIB_PATH} \
+--Wl,-rpath-link,${TARGET_LIB_PATH} \
+--Wl,--allow-shlib-undefined \
+-")
++set(CMAKE_MAKE_PROGRAM "/usr/bin/make" CACHE FILEPATH "Path to the make program" FORCE)
++set(GIT_EXECUTABLE "/usr/bin/git" CACHE FILEPATH "Path to the git program" FORCE)
++set(PKG_CONFIG_EXECUTABLE "/usr/bin/pkg-config" CACHE FILEPATH "Path to the pkg-config program" FORCE)
+ 
+-# Set compiler and linker flags
+-set(CMAKE_C_FLAGS "${INCLUDE_FLAGS}" CACHE STRING "" FORCE)
+-set(CMAKE_CXX_FLAGS "${INCLUDE_FLAGS}" CACHE STRING "" FORCE)
+-set(CMAKE_EXE_LINKER_FLAGS "${LINKER_FLAGS}" CACHE STRING "" FORCE)
+-set(CMAKE_SHARED_LINKER_FLAGS "${LINKER_FLAGS}" CACHE STRING "" FORCE)
++# Because CMAKE_SYSTEM_NAME is set in a toolchain file, CMake does not detect
++# the Debian multiarch triplet; without it system package configs such as
++# /usr/lib/x86_64-linux-gnu/cmake/opencv4 are not searched.
++set(CMAKE_LIBRARY_ARCHITECTURE "x86_64-linux-gnu" CACHE STRING "" FORCE)
++
++# Everything the firmware needs lives in the sysroot (include/ and lib/).
++set(CMAKE_PREFIX_PATH ${HYWK_SYSROOT} CACHE STRING "" FORCE)
++set(CMAKE_INCLUDE_PATH ${HYWK_SYSROOT}/include)
++set(CMAKE_LIBRARY_PATH ${HYWK_SYSROOT}/lib /usr/lib/x86_64-linux-gnu)
++
++include_directories(
++    ${HYWK_SYSROOT}/include
++    ${HYWK_SYSROOT}/include/tflite
++    ${HYWK_SYSROOT}/include/tensorflow
++    ${HYWK_SYSROOT}/include/tensorflow/lite
++)
++link_directories(${HYWK_SYSROOT}/lib)
+ 
+-# --- RPATH Handling ---
+-# Don't add build paths to RPATH
++# RPATH handling: the binary finds the shared libraries it was linked against
++# (libonnxruntime.so, fastrtps, ...) through the install RPATH plus the runtime
++# LD_LIBRARY_PATH used by run_studio_sim.sh.
+ set(CMAKE_SKIP_BUILD_RPATH TRUE CACHE BOOL "Skip RPATH for build tree" FORCE)
+-# Use the RPATH intended for installation even in the build tree
+ set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE CACHE BOOL "Build with install RPATH" FORCE)
+-# Set the RPATH relative to the executable's location for bundled libraries
+-set(CMAKE_INSTALL_RPATH "\$ORIGIN/../lib" CACHE STRING "Installation RPATH" FORCE)
+-# --- End RPATH Handling ---
++set(CMAKE_INSTALL_RPATH "\$ORIGIN/../lib:${HYWK_SYSROOT}/lib" CACHE STRING "Installation RPATH" FORCE)
+ 
+-# Prevent CMake from trying compiler tests that won't work in cross-compilation
++# Native build: no cross-compilation try_compile quirks.
+ set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+-
+-# Only search for libraries and includes in the target directories
+-set(CMAKE_FIND_ROOT_PATH
+-    ${TARGET_FS}
+-    ${TARGET_ARCH_LIB_PATH}
+-    ${TARGET_LIB_PATH}
+-    ${COMPILER_SYSROOT}
+-    ${TOOLCHAIN_PATH}
+-)
+-set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+-set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+-set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+-set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+-
+-# Explicitly set the prefix path for find_package within the sysroot
+-set(CMAKE_PREFIX_PATH ${TARGET_FS}/usr)
+-
+-# Add target library path for find_library
+-link_directories(${TARGET_ARCH_LIB_PATH})
+diff --git a/team_com/network/tc_network.h b/team_com/network/tc_network.h
+index 482503d..1d70a84 100644
+--- a/team_com/network/tc_network.h
++++ b/team_com/network/tc_network.h
+@@ -1,6 +1,7 @@
+ #include <boost/archive/binary_oarchive.hpp>
+ #include <boost/serialization/optional.hpp>
+ #include <boost/serialization/vector.hpp>
++#include <atomic>
+ #include <sstream>
+ #include <thread>
+ 
+@@ -11,15 +12,22 @@ public:
+     TeamComNetwork(uint8_t team_id, bool sending_allowed = true);
+     ~TeamComNetwork() {
+         shutdown = true;
++        // The sender blocks in tc_internal::broadcast.next(); publish a dummy
++        // entry so it can observe the shutdown flag and return.
++        tc_internal::broadcast.publish(TeamComData{});
+         if (sender.joinable())
+             sender.join();
+-        receiver.join();
++        if (receiver.joinable())
++            receiver.join();
+     }
+ 
+ private:
+     void send() {
+         while (!shutdown) {
+             TeamComData data = tc_internal::broadcast.next();
++            if (shutdown) {
++                break;
++            }
+             std::string msg;
+             std::stringstream ss;
+             boost::archive::binary_oarchive oa(ss);
+@@ -33,5 +41,5 @@ private:
+     std::thread sender;
+     std::thread receiver;
+     uint8_t team_id;
+-    bool shutdown = false;
++    std::atomic<bool> shutdown{false};
+ };
+diff --git a/team_strategy/robocup_strategy.cpp b/team_strategy/robocup_strategy.cpp
+index 28d3c1d..1b5cfb6 100644
+--- a/team_strategy/robocup_strategy.cpp
++++ b/team_strategy/robocup_strategy.cpp
+@@ -181,7 +181,11 @@ point_2d RobocupStrategy::globalBall(int64_t min_time) {
+                                                       robots[ball_idx].pos);
+             last_seen_ball = global_ball;
+             last_seen_ball_time = robots[ball_idx].sent_time_us;
+-        } else if (last_seen_ball && last_seen_ball_time >= min_time) {
++        } else if (last_seen_ball && last_seen_ball_time >= min_time
++#ifdef STUDIO_SIM_CAMERA
++                   && time_us() - last_seen_ball_time < 4_s
++#endif
++        ) {
+             global_ball = *last_seen_ball;
+         } else {
+             global_ball = middle_point;
+@@ -315,13 +319,20 @@ shared_ptr<Order> RobocupStrategy::play() {
+     point_2d global_ball = globalBall();
+     bool stupid_striker = isStupidStriker(global_ball);
+ 
++#ifdef STUDIO_SIM_CAMERA
++    const bool allow_kickoff_ball_check = time_us_inPlay >= 3_s;
++#else
++    const bool allow_kickoff_ball_check = true;
++#endif
+     if (play_state == PlayState::WAITING_FOR_OWN_KICKOFF) {
+-        if (time_us_inPlay >= 10_s || (cur_striker && isBallFreeInKickoff(robots[*cur_striker]))) {
++        if (time_us_inPlay >= 10_s ||
++            (allow_kickoff_ball_check && cur_striker && isBallFreeInKickoff(robots[*cur_striker]))) {
+             LOG_S(INFO) << "Kickoff done: " << time_us_inPlay;
+             play_state = PlayState::PLAYING;
+         }
+     } else if (play_state == PlayState::WAITING_FOR_OPP_KICKOFF) {
+-        if (time_us_inPlay >= 10_s || (cur_striker && isBallFreeInKickoff(robots[*cur_striker]))) {
++        if (time_us_inPlay >= 10_s ||
++            (allow_kickoff_ball_check && cur_striker && isBallFreeInKickoff(robots[*cur_striker]))) {
+             LOG_S(INFO) << "Kickoff done: " << time_us_inPlay;
+             play_state = PlayState::PLAYING;
+         }
+diff --git a/team_strategy_debugger/CMakeLists.txt b/team_strategy_debugger/CMakeLists.txt
+index b4e35e4..0625bb0 100644
+--- a/team_strategy_debugger/CMakeLists.txt
++++ b/team_strategy_debugger/CMakeLists.txt
+@@ -18,25 +18,11 @@ FetchContent_Declare(loguru
+ set(LOGURU_WITH_STREAMS TRUE)
+ FetchContent_MakeAvailable(loguru)
+ 
+-add_subdirectory(../utils/pub_sub pub_sub)
+-add_subdirectory(../orders orders)
+-add_subdirectory(../soccerfield soccerfield)
+-add_subdirectory(../fluxlog fluxlog)
+-add_subdirectory(../utils/time time)
+-add_subdirectory(../utils/dribbling_direction dribbling_direction)
+-add_subdirectory(../localization/pub_sub localization_pub_sub)
+-add_subdirectory(../team_com/manager team_com_manager)
+-add_subdirectory(../team_com/pub_sub team_com_pub_sub)
+-add_subdirectory(../team_com/network team_com_network)
+-add_subdirectory(../game_controller/pub_sub game_controller_pub_sub)
+-add_subdirectory(../sensor/pub_sub sensor_pub_sub)
+-add_subdirectory(../utils utils)
+-add_subdirectory(../team_strategy team_strategy)
+-add_subdirectory(../team_strategy/pub_sub team_strategy_pub_sub)
+-add_subdirectory(../multi_target_tracker/pub_sub multi_target_tracker_pub_sub)
+-
+-set(Boost_SELECTED_LIBS system thread process interprocess filesystem)
+-
++# 这些依赖必须先于 add_subdirectory。子目录里的 fluxlog 会立刻链接 rerun_sdk，
++# robot 侧的目标也会链接 Boost。原来的文件把 FetchContent 写在子目录之后，
++# 单独配置 team_strategy_debugger 时目标还不存在。只改仿真副本。
++set(Boost_SELECTED_LIBS system thread process interprocess filesystem serialization)
++set(BOOST_INCLUDE_LIBRARIES ${Boost_SELECTED_LIBS} CACHE STRING "Limit the Boost build to the libraries this debugger links")
+ FetchContent_Declare(
+     Boost
+     URL https://github.com/boostorg/boost/releases/download/boost-1.88.0/boost-1.88.0-cmake.tar.xz
+@@ -51,20 +37,32 @@ FetchContent_Declare(
+         GIT_REPOSITORY https://github.com/cmmw/imgui-glfw-glad-glm.git
+         GIT_TAG v4.2.0
+ )
+-
+ FetchContent_MakeAvailable(imgui-glfw-glad-glm)
+ 
+-
+-
+-# Use system Arrow library instead of building a custom one
+-# This avoids CMake compatibility issues with Arrow's outdated dependencies
+-set(RERUN_DOWNLOAD_AND_BUILD_ARROW OFF)
+-
++# 本机没有系统 Arrow。打开这个开关后，Rerun 会自己拉一份最小 Arrow，仿真副本才能配过。
++set(RERUN_DOWNLOAD_AND_BUILD_ARROW ON CACHE BOOL "" FORCE)
+ FetchContent_Declare(rerun_sdk
+   URL https://github.com/rerun-io/rerun/releases/download/${RERUN_VERSION}/rerun_cpp_sdk.zip
+ )
+ FetchContent_MakeAvailable(rerun_sdk)
+ 
++add_subdirectory(../utils/pub_sub pub_sub)
++add_subdirectory(../orders orders)
++add_subdirectory(../soccerfield soccerfield)
++add_subdirectory(../fluxlog fluxlog)
++add_subdirectory(../utils/time time)
++add_subdirectory(../utils/dribbling_direction dribbling_direction)
++add_subdirectory(../localization/pub_sub localization_pub_sub)
++add_subdirectory(../team_com/manager team_com_manager)
++add_subdirectory(../team_com/pub_sub team_com_pub_sub)
++add_subdirectory(../team_com/network team_com_network)
++add_subdirectory(../game_controller/pub_sub game_controller_pub_sub)
++add_subdirectory(../sensor/pub_sub sensor_pub_sub)
++add_subdirectory(../utils utils)
++add_subdirectory(../team_strategy team_strategy)
++add_subdirectory(../team_strategy/pub_sub team_strategy_pub_sub)
++add_subdirectory(../multi_target_tracker/pub_sub multi_target_tracker_pub_sub)
++
+ # Add the main visualizer executable
+ add_executable(visualizer visualizer.cpp soccer_field_visualizer.cpp)
+ target_link_libraries(visualizer PRIVATE
+diff --git a/team_strategy_debugger/debugger.cpp b/team_strategy_debugger/debugger.cpp
+index e223763..7b9cd88 100644
+--- a/team_strategy_debugger/debugger.cpp
++++ b/team_strategy_debugger/debugger.cpp
+@@ -5,6 +5,8 @@
+ #include <boost/interprocess/managed_shared_memory.hpp>
+ #include <boost/interprocess/sync/interprocess_semaphore.hpp>
+ #include <boost/process/v2/process.hpp>
++#include <cstdlib>
++#include <fstream>
+ #include <iostream>
+ #include <optional>
+ #include <string>
+@@ -35,6 +37,24 @@ static void glfw_error_callback(int error, const char* description) {
+     std::cerr << "Glfw Error " << error << ": " << description << std::endl;
+ }
+ 
++// HYWK_STUDIO_POSE 指向一个文本文件：ball_x ball_y robot_x robot_y robot_yaw。
++// 坐标来自 Booster Studio 的 MuJoCo 场地，单位米，原点在中圈，x 从左门指向右门。
++static bool read_studio_pose(ipc::Vector2f& ball, ipc::Vector2f& robot, float& yaw) {
++    const char* path = std::getenv("HYWK_STUDIO_POSE");
++    if (path == nullptr || path[0] == '\0') {
++        return false;
++    }
++    std::ifstream in(path);
++    float bx = 0.f, by = 0.f, rx = 0.f, ry = 0.f, ryaw = 0.f;
++    if (!in || !(in >> bx >> by >> rx >> ry >> ryaw)) {
++        return false;
++    }
++    ball = {bx, by};
++    robot = {rx, ry};
++    yaw = ryaw;
++    return true;
++}
++
+ int main(int argc, char* argv[]) {
+     int debug_robot_id = -1;
+     if (argc > 2 && std::string(argv[1]) == "--debug-robot") {
+@@ -66,7 +86,8 @@ int main(int argc, char* argv[]) {
+     segment.construct<ipc::barrier>(ipc::TickStartBarrierName)(barrier_count);
+     segment.construct<ipc::barrier>(ipc::TickCompletionBarrierName)(barrier_count);
+ 
+-    game_state->state = GameState::Initial;
++    const bool studio_link = std::getenv("HYWK_STUDIO_POSE") != nullptr;
++    game_state->state = studio_link ? GameState::Playing : GameState::Initial;
+     game_state->time_us = 0;
+     const auto start_positions = SoccerField::startingPositions();
+     for (int i = 0; i < NUM_ROBOTS; ++i) {
+@@ -102,11 +123,19 @@ int main(int argc, char* argv[]) {
+ 
+     constexpr int64_t sim_time_step_us = 1'000'000 / 30;
+     float sim_time_factor = 1.0;
+-    bool paused = true;
++    bool paused = std::getenv("HYWK_STUDIO_POSE") == nullptr;
+     int64_t last_sim_time_step_us = 0;
++    if (!paused) {
++        last_sim_time_step_us = std::chrono::duration_cast<std::chrono::microseconds>(
++                                        std::chrono::system_clock::now().time_since_epoch())
++                                        .count();
++        std::cerr << "Studio pose link enabled, strategy loop starts unpaused\n";
++    }
+     bool shutdown_sim = false;
+     std::mutex sim_time_mutex;
+-    (*robot_states)[0].penalized = true;
++    if (!studio_link) {
++        (*robot_states)[0].penalized = true;
++    }
+ 
+     bool is_dragging_ball = false;
+ 
+@@ -131,10 +160,26 @@ int main(int argc, char* argv[]) {
+             int64_t next_sim_time_step_us = last_sim_time_step_us;
+             lock.unlock();
+ 
++            ipc::Vector2f studio_ball;
++            ipc::Vector2f studio_robot;
++            float studio_yaw = 0.f;
++            if (read_studio_pose(studio_ball, studio_robot, studio_yaw) && !robot_states->empty()) {
++                game_state->ball_position = studio_ball;
++                (*robot_states)[0].position = studio_robot;
++                (*robot_states)[0].orientation = studio_yaw;
++            }
++
+             start_barrier->wait();  // Wait for all robots to be ready for the tick
+ 
+             // All robots are ready, update game state
+             game_state->time_us += sim_time_step_us;
++            if (game_state->time_us % 1'000'000 < sim_time_step_us) {
++                const auto ball = game_state->ball_position;
++                std::cerr << "strategy tick " << (game_state->time_us / 1'000'000) << "s"
++                          << " ball=" << (ball ? ball->x : 0.f) << "," << (ball ? ball->y : 0.f)
++                          << " robot0=" << (*robot_states)[0].position.x << ","
++                          << (*robot_states)[0].position.y << "\n";
++            }
+ 
+             completion_barrier->wait();  // Wait for all robots to finish the tick
+ 
+diff --git a/team_strategy_debugger/robot_process.cpp b/team_strategy_debugger/robot_process.cpp
+index 43def4d..28982bf 100644
+--- a/team_strategy_debugger/robot_process.cpp
++++ b/team_strategy_debugger/robot_process.cpp
+@@ -5,6 +5,8 @@
+ #include <boost/serialization/vector.hpp>
+ #include <chrono>
+ #include <cmath>
++#include <cstdlib>
++#include <fstream>
+ #include <iostream>
+ #include <memory>
+ #include <sstream>
+@@ -273,6 +275,24 @@ int main(int argc, char* argv[]) {
+             //     std::cout << "Robot " << robot_id << " received null order" << std::endl;
+             // }
+             process_order(order, robot_state, *game_state_ipc);
++            if (robot_id == 0) {
++                if (const char* path = std::getenv("HYWK_WALK_TARGET");
++                    path != nullptr && path[0] != '\0') {
++                    std::ofstream out(path, std::ios::trunc);
++                    if (robot_state.walk_target) {
++                        const auto& target = *robot_state.walk_target;
++                        out << target.x << ' ' << target.y << ' ' << target.a << '\n';
++                    } else if (dynamic_cast<MoveBallGoalOrder*>(order.get()) &&
++                               game_state_ipc->ball_position) {
++                        const auto& ball = *game_state_ipc->ball_position;
++                        const float heading = std::atan2(ball.y - robot_state.position.y,
++                                                         ball.x - robot_state.position.x);
++                        out << ball.x << ' ' << ball.y << ' ' << heading << '\n';
++                    } else {
++                        out << "none\n";
++                    }
++                }
++            }
+             completion_barrier->wait();
+ 
+             // --- 4. Handle team communication ---
+diff --git a/tflite_sysroot.cmake b/tflite_sysroot.cmake
+index a09d469..f06683d 100644
+--- a/tflite_sysroot.cmake
++++ b/tflite_sysroot.cmake
+@@ -1,86 +1,72 @@
+-# TensorFlow Lite and dependencies from sysroot only
++# TensorFlow Lite and dependencies from the sysroot only.
++#
++# The repository ships a self-contained x86_64 TFLite build under
++# vision/tflite/x64 (libtensorflow-lite.a, XNNPACK, a monolithic libruy.a,
++# flatbuffers, farmhash, fft2d, cpuinfo, pthreadpool).  The ARM sysroot this
++# file used to describe had ruy split into per-kernel archives; both layouts
++# are supported below.
+ 
+ include_directories(
+     ${CMAKE_PREFIX_PATH}/include/tensorflow
+     ${CMAKE_PREFIX_PATH}/include/tensorflow/lite
+ )
+ 
+-add_library(XNNPACK STATIC IMPORTED)
+-set_target_properties(XNNPACK PROPERTIES IMPORTED_LOCATION ${CMAKE_PREFIX_PATH}/lib/libXNNPACK.a)
++function(hywk_optional_static_lib target file)
++  # Create an IMPORTED static target only when the archive exists in the
++  # sysroot.  Some TFLite builds fold a dependency into libtensorflow-lite.a.
++  if(NOT TARGET ${target} AND EXISTS "${file}")
++    add_library(${target} STATIC IMPORTED)
++    set_target_properties(${target} PROPERTIES IMPORTED_LOCATION "${file}")
++  endif()
++endfunction()
+ 
+-target_include_directories(XNNPACK INTERFACE ${CMAKE_PREFIX_PATH}/include)
+-
+-add_library(tensorflow-lite STATIC IMPORTED)
+-set_target_properties(tensorflow-lite PROPERTIES IMPORTED_LOCATION ${CMAKE_PREFIX_PATH}/lib/libtensorflow-lite.a)
+-
+-if(NOT TARGET pthreadpool)
+-  add_library(pthreadpool STATIC IMPORTED)
+-  set_target_properties(pthreadpool PROPERTIES IMPORTED_LOCATION ${CMAKE_PREFIX_PATH}/lib/libpthreadpool.a)
+-endif()
+-
+-if(NOT TARGET cpuinfo)
+-  add_library(cpuinfo STATIC IMPORTED)
+-  set_target_properties(cpuinfo PROPERTIES IMPORTED_LOCATION ${CMAKE_PREFIX_PATH}/lib/libcpuinfo.a)
+-endif()
+-
+-if(NOT TARGET flatbuffers)
+-  add_library(flatbuffers STATIC IMPORTED)
+-  set_target_properties(flatbuffers PROPERTIES IMPORTED_LOCATION ${CMAKE_PREFIX_PATH}/lib/libflatbuffers.a)
+-endif()
+-
+-if(NOT TARGET farmhash)
+-  add_library(farmhash STATIC IMPORTED)
+-  set_target_properties(farmhash PROPERTIES IMPORTED_LOCATION ${CMAKE_PREFIX_PATH}/lib/libfarmhash.a)
+-endif()
+-
+-if(NOT TARGET fft2d_fftsg)
+-  add_library(fft2d_fftsg STATIC IMPORTED)
+-  set_target_properties(fft2d_fftsg PROPERTIES IMPORTED_LOCATION ${CMAKE_PREFIX_PATH}/lib/libfft2d_fftsg.a)
+-endif()
+-if(NOT TARGET fft2d_fftsg2d)
+-  add_library(fft2d_fftsg2d STATIC IMPORTED)
+-  set_target_properties(fft2d_fftsg2d PROPERTIES IMPORTED_LOCATION ${CMAKE_PREFIX_PATH}/lib/libfft2d_fftsg2d.a)
+-endif()
+-
+-# CLOG for cpuinfo logging
+-if(NOT TARGET clog)
+-  add_library(clog STATIC IMPORTED)
+-  set_target_properties(clog PROPERTIES IMPORTED_LOCATION ${CMAKE_PREFIX_PATH}/lib/libclog.a)
+-endif()
++hywk_optional_static_lib(XNNPACK      ${CMAKE_PREFIX_PATH}/lib/libXNNPACK.a)
++hywk_optional_static_lib(tensorflow-lite ${CMAKE_PREFIX_PATH}/lib/libtensorflow-lite.a)
++hywk_optional_static_lib(pthreadpool  ${CMAKE_PREFIX_PATH}/lib/libpthreadpool.a)
++hywk_optional_static_lib(cpuinfo      ${CMAKE_PREFIX_PATH}/lib/libcpuinfo.a)
++hywk_optional_static_lib(flatbuffers  ${CMAKE_PREFIX_PATH}/lib/libflatbuffers.a)
++hywk_optional_static_lib(farmhash     ${CMAKE_PREFIX_PATH}/lib/libfarmhash.a)
++hywk_optional_static_lib(fft2d_fftsg  ${CMAKE_PREFIX_PATH}/lib/libfft2d_fftsg.a)
++hywk_optional_static_lib(fft2d_fftsg2d ${CMAKE_PREFIX_PATH}/lib/libfft2d_fftsg2d.a)
++hywk_optional_static_lib(clog         ${CMAKE_PREFIX_PATH}/lib/libclog.a)
+ 
+ if(NOT TARGET ruy)
+   add_library(ruy INTERFACE IMPORTED)
+-  target_link_libraries(ruy INTERFACE
+-    -Wl,--start-group
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_allocator.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_apply_multiplier.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_block_map.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_blocking_counter.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_context.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_context_get_ctx.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_cpuinfo.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_ctx.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_denormal.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_frontend.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_have_built_path_for_avx.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_have_built_path_for_avx2_fma.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_have_built_path_for_avx512.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_kernel_arm.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_kernel_avx.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_kernel_avx2_fma.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_kernel_avx512.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_pack_arm.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_pack_avx.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_pack_avx2_fma.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_pack_avx512.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_prepacked_cache.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_prepare_packed_matrices.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_system_aligned_alloc.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_thread_pool.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_trmul.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_tune.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_wait.a
+-    ${CMAKE_PREFIX_PATH}/lib/libruy_profiler_instrumentation.a
+-    -Wl,--end-group
+-  )
++  if(EXISTS "${CMAKE_PREFIX_PATH}/lib/libruy.a")
++    target_link_libraries(ruy INTERFACE ${CMAKE_PREFIX_PATH}/lib/libruy.a)
++  else()
++    target_link_libraries(ruy INTERFACE
++      -Wl,--start-group
++      ${CMAKE_PREFIX_PATH}/lib/libruy_allocator.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_apply_multiplier.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_block_map.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_blocking_counter.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_context.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_context_get_ctx.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_cpuinfo.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_ctx.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_denormal.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_frontend.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_have_built_path_for_avx.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_have_built_path_for_avx2_fma.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_have_built_path_for_avx512.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_kernel_arm.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_kernel_avx.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_kernel_avx2_fma.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_kernel_avx512.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_pack_arm.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_pack_avx.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_pack_avx2_fma.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_pack_avx512.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_prepacked_cache.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_prepare_packed_matrices.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_system_aligned_alloc.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_thread_pool.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_trmul.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_tune.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_wait.a
++      ${CMAKE_PREFIX_PATH}/lib/libruy_profiler_instrumentation.a
++      -Wl,--end-group
++    )
++  endif()
+ endif()
+diff --git a/toolchains/StudioSim.Dockerfile b/toolchains/StudioSim.Dockerfile
+new file mode 100644
+index 0000000..be96e5f
+--- /dev/null
++++ b/toolchains/StudioSim.Dockerfile
+@@ -0,0 +1,135 @@
++# Build image for the x86 Booster Studio port of Firmware-Salvador.
++#
++# Base is the same image Studio uses for the virtual K1, so the prebuilt
++# libbooster_robotics_sdk.a, FastDDS 2.6 and the glibc/g++ ABI match the
++# runtime container exactly.
++#
++# Build context: tools/sim-src (pre-downloaded tarballs + tflite x64 libs)
++#   docker build -f sim/Firmware-Salvador/toolchains/StudioSim.Dockerfile \
++#                -t hywk-sim-build tools/sim-src
++#
++# Result: /opt/hywk-sysroot with include/ and lib/ for all firmware deps.
++
++FROM booster-robotics-registry.cn-beijing.cr.aliyuncs.com/virtual-robot/virtual-robot:0.9.8-alpha-humble
++
++ARG DEBIAN_FRONTEND=noninteractive
++# Compiling Boost/Arrow is memory hungry: 32 parallel g++ on a 15 GB machine
++# without swap froze the whole desktop (2026-11-17).  Keep this conservative;
++# the build is also run with `docker build -m 8g` so the kernel kills the build
++# instead of thrashing the host.
++ARG JOBS=8
++ENV SYSROOT=/opt/hywk-sysroot
++
++# OpenCV / Eigen come from Ubuntu 22.04 (OpenCV 4.5.4).  The ARM toolchain
++# image had them baked in; here apt is enough.
++RUN apt-get update && apt-get install -y --no-install-recommends \
++        libopencv-dev libeigen3-dev build-essential unzip zstd ca-certificates \
++        file ninja-build \
++    && rm -rf /var/lib/apt/lists/*
++
++RUN mkdir -p ${SYSROOT}/include ${SYSROOT}/lib ${SYSROOT}/bin
++
++# ---------------------------------------------------------------- Boost 1.89
++# boost_sysroot.cmake requires 1.89.  Only three libraries are needed.
++COPY boost_1_89_0.tar.gz /tmp/src/
++RUN cd /tmp/src && tar xf boost_1_89_0.tar.gz && cd boost_1_89_0 \
++    && ./bootstrap.sh --prefix=${SYSROOT} \
++         --with-libraries=program_options,filesystem,serialization \
++    && ./b2 -j"${JOBS}" --layout=system variant=release link=shared threading=multi install \
++    && cd / && rm -rf /tmp/src/boost_1_89_0 /tmp/src/boost_1_89_0.tar.gz
++
++# ------------------------------------------------------------------- loguru
++COPY loguru.tar.gz /tmp/src/
++RUN cd /tmp/src && tar xf loguru.tar.gz \
++    && mkdir -p ${SYSROOT}/include/loguru \
++    && cp loguru-2.1.0/loguru.hpp ${SYSROOT}/include/loguru/ \
++    && g++ -O2 -fPIC -pthread -DLOGURU_WITH_STREAMS=1 -I loguru-2.1.0 \
++           -c loguru-2.1.0/loguru.cpp -o /tmp/loguru.o \
++    && ar rcs ${SYSROOT}/lib/libloguru.a /tmp/loguru.o \
++    && rm -rf /tmp/src/loguru.tar.gz loguru-2.1.0 /tmp/loguru.o
++
++# --------------------------------------------------------------------- rerun
++# The released C++ SDK is not a single prebuilt archive: it has to be compiled
++# against Arrow C++.  Arrow 18.0.0 is the version the SDK pins
++# (download_and_build_arrow.cmake), so build a minimal static Arrow first and
++# then the SDK with RERUN_DOWNLOAD_AND_BUILD_ARROW=OFF.
++COPY arrow-18.0.0.tar.gz /tmp/src/
++COPY rerun_cpp_sdk.zip /tmp/src/
++RUN cd /tmp/src && tar xf arrow-18.0.0.tar.gz \
++    && cmake -S apache-arrow-18.0.0/cpp -B /tmp/arrow-build -GNinja \
++         -DCMAKE_BUILD_TYPE=Release \
++         -DCMAKE_INSTALL_PREFIX=${SYSROOT} \
++         -DCMAKE_INSTALL_LIBDIR=lib \
++         -DCMAKE_PREFIX_PATH=${SYSROOT} \
++         -DARROW_BUILD_SHARED=OFF -DARROW_BUILD_STATIC=ON \
++         -DARROW_COMPUTE=OFF -DARROW_IPC=ON \
++         -DARROW_JEMALLOC=OFF -DARROW_MIMALLOC=OFF \
++         -DARROW_BOOST_USE_SHARED=OFF -DBOOST_SOURCE=SYSTEM \
++    && cmake --build /tmp/arrow-build -j"${JOBS}" \
++    && cmake --install /tmp/arrow-build \
++    && rm -rf /tmp/arrow-build /tmp/src/apache-arrow-18.0.0 /tmp/src/arrow-18.0.0.tar.gz
++
++RUN cd /tmp/src && unzip -q rerun_cpp_sdk.zip \
++    && cmake -S rerun_cpp_sdk -B /tmp/rerun-build -GNinja \
++         -DCMAKE_BUILD_TYPE=Release \
++         -DCMAKE_INSTALL_PREFIX=${SYSROOT} \
++         -DCMAKE_PREFIX_PATH=${SYSROOT} \
++         -DRERUN_DOWNLOAD_AND_BUILD_ARROW=OFF \
++         -DRERUN_ARROW_LINK_SHARED=OFF \
++         -DArrow_DIR=${SYSROOT}/lib/cmake/arrow \
++    && cmake --build /tmp/rerun-build -j"${JOBS}" \
++    && cmake --install /tmp/rerun-build \
++    && ln -sf ${SYSROOT}/lib/librerun_c__linux_x64.a ${SYSROOT}/lib/librerun_c.a \
++    && rm -rf /tmp/rerun-build /tmp/src/rerun_cpp_sdk /tmp/src/rerun_cpp_sdk.zip
++
++# --------------------------------------------------------------- onnxruntime
++COPY onnxruntime-linux-x64-1.20.1.tgz /tmp/src/
++RUN cd /tmp/src && tar xf onnxruntime-linux-x64-1.20.1.tgz \
++    && cp -a onnxruntime-linux-x64-1.20.1/include/* ${SYSROOT}/include/ \
++    && cp -a onnxruntime-linux-x64-1.20.1/lib/* ${SYSROOT}/lib/ \
++    && cd / && rm -rf /tmp/src/onnxruntime-linux-x64-1.20.1 /tmp/src/onnxruntime-linux-x64-1.20.1.tgz
++
++# --------------------------------------------------------------------- SIMDe
++COPY simde.tar.gz /tmp/src/
++RUN cd /tmp/src && tar xf simde.tar.gz \
++    && cp -a simde-0.8.2/simde ${SYSROOT}/include/ \
++    && cd / && rm -rf /tmp/src/simde.tar.gz simde-0.8.2
++
++# ----------------------------------------------------------- TensorFlow Lite
++# The repository already ships x86_64 static libs under vision/tflite/x64.
++# The tfliteexecuter sources expect the upstream tensorflow/lite/... header
++# layout, so build that tree from the in-tree (renamed) C API headers.
++COPY tflite/ /tmp/src/tflite/
++RUN mkdir -p ${SYSROOT}/include/tensorflow/lite/c \
++             ${SYSROOT}/include/tensorflow/lite/delegates/xnnpack \
++             ${SYSROOT}/include/tflite \
++    && cp /tmp/src/tflite/*.h ${SYSROOT}/include/tflite/ \
++    && cp /tmp/src/tflite/tflite_c_api.h        ${SYSROOT}/include/tensorflow/lite/c/c_api.h \
++    && cp /tmp/src/tflite/tflite_c_api_common.h ${SYSROOT}/include/tensorflow/lite/c/common.h \
++    && cp /tmp/src/tflite/tflite_c_api_types.h  ${SYSROOT}/include/tensorflow/lite/c/c_api_types.h \
++    && cp /tmp/src/tflite/tflite_c_api_xnnpack_delegate.h \
++          ${SYSROOT}/include/tensorflow/lite/delegates/xnnpack/xnnpack_delegate.h \
++    && cp /tmp/src/tflite/x64/*.a ${SYSROOT}/lib/ \
++    && rm -rf /tmp/src/tflite
++
++# --------------------------------------------------------------- Booster SDK
++# SDK static lib and generated IDL headers, its bundled FastDDS/fastcdr/
++# foonathan headers, plus the runtime .so files from the ROS 2 installation.
++RUN cp -a /opt/booster/python3/site-packages/include/booster* ${SYSROOT}/include/ \
++    && cp /opt/booster/python3/site-packages/lib/libbooster_robotics_sdk.a ${SYSROOT}/lib/ \
++    && cp -a /opt/booster/python3/site-packages/include/booster_fastdds/. ${SYSROOT}/include/ \
++    && cp -a /opt/ros/humble/lib/libfastrtps.so* /opt/ros/humble/lib/libfastcdr.so* \
++             /opt/ros/humble/lib/libfoonathan_memory-*.a ${SYSROOT}/lib/
++
++# Sanity: the pieces the CMake files look for must exist.
++RUN set -e; for f in lib/libboost_program_options.so lib/libloguru.a \
++                       lib/librerun_sdk.a lib/libarrow.a \
++                       lib/libonnxruntime.so \
++                       lib/libtensorflow-lite.a lib/libXNNPACK.a \
++                       lib/libbooster_robotics_sdk.a lib/libfastrtps.so \
++                       include/rerun.hpp include/onnxruntime_cxx_api.h \
++                       include/simde/arm/neon.h; do \
++      test -e "${SYSROOT}/$f" || { echo "MISSING ${SYSROOT}/$f"; exit 1; }; done; \
++    echo "hywk-sim-build sysroot OK"
++
++WORKDIR /workspace
+diff --git a/utils/cam_constants.h b/utils/cam_constants.h
+index 63221bb..b66e534 100644
+--- a/utils/cam_constants.h
++++ b/utils/cam_constants.h
+@@ -37,9 +37,17 @@ constexpr point_3d cam_neck{.07f, 0, .115f};
+ constexpr float torso_length  = 0.31f;
+ constexpr float foot_height   = 0.02f;
+ 
++#ifdef STUDIO_SIM_CAMERA
++constexpr float upper_cam_pitch = 0.0f;
++
++// K1.xml (Booster Studio): rgbd_camera is mounted on Head_2 centerline at (0.0613, 0, 0.108)
++// with horizontal optical axis (quat 0.5 0.5 -0.5 -0.5).
++constexpr point_3d cam_neck{0.0613f, 0.0f, 0.108f};
++#else
+ constexpr float upper_cam_pitch = 0.244f;
+ 
+ // Relative position of upper cam to the neck joint
+ constexpr point_3d cam_neck{.05f, -0.035f, .09f};
++#endif
+ 
+ #endif
+diff --git a/utils/cam_pose/cam_pose.cpp b/utils/cam_pose/cam_pose.cpp
+index a0eccc9..1a0f653 100644
+--- a/utils/cam_pose/cam_pose.cpp
++++ b/utils/cam_pose/cam_pose.cpp
+@@ -107,9 +107,17 @@ std::optional<point_2d> CamUtils::project(const point_2d& p_, float height,
+         return std::nullopt;
+     if (auto p = CamUtils::pixelToPlane(p_.x, p_.y, cam_pose.plane, cam_pose.fx, cam_pose.fy,
+                                         cam_pose.cx, cam_pose.cy, height)) {
++#ifdef STUDIO_SIM_CAMERA
++        // *p is camera-to-point in the level frame; add the pitch-rotated neck-to-camera
++        // lever arm before rotating by head yaw into the body frame.
++        const point_3d cam_offset = cam_neck.rotated_y(cam_pose.head_angles.pitch);
++        return (cam_pose.rotation.multiply(*p).xy() + cam_offset.xy())
++                .rotated(cam_pose.head_angles.yaw);
++#else
+         // TODO: Properly account for pitch-related changes to the position.
+         return (cam_pose.rotation.multiply(*p).xy() - cam_neck.xy())
+                 .rotated(cam_pose.head_angles.yaw);
++#endif
+     }
+     return std::nullopt;
+ }
+@@ -177,8 +185,28 @@ std::optional<point_2d> CamUtils::projectWithDepth(float px, float py, float dep
+     point_3d cam_dir((px - cam_pose.cx) / cam_pose.fx, (py - cam_pose.cy) / cam_pose.fy, 1.0f);
+     point_3d world_dir(cam_dir.z, -cam_dir.x, -cam_dir.y);
+     point_3d world_point = world_dir * depth;
++#ifdef STUDIO_SIM_CAMERA
++    const point_3d cam_offset = cam_neck.rotated_y(cam_pose.head_angles.pitch);
++    return (cam_pose.rotation.multiply(world_point).xy() + cam_offset.xy())
++            .rotated(cam_pose.head_angles.yaw);
++#else
+     return (cam_pose.rotation.multiply(world_point).xy() - cam_neck.xy())
+             .rotated(cam_pose.head_angles.yaw);
++#endif
++}
++
++std::vector<float> CamUtils::kinematicGroundPlane(const CamPose& cam_pose) {
++    // Transform world up (0, 0, 1) through the same inverse rotation chain as
++    // CamUtils::relToCam() into the camera-forward frame (wx=cam_z, wy=-cam_x, wz=-cam_y).
++    point_3d n_cam = point_3d(0.f, 0.f, 1.f)
++                             .rotated_x(-cam_pose.body_angles.roll)
++                             .rotated_y(-cam_pose.body_angles.pitch)
++                             .rotated_z(-cam_pose.head_angles.yaw)
++                             .rotated_y(-cam_pose.head_angles.pitch - upper_cam_pitch);
++    if (n_cam.z < 0.f) {
++        n_cam *= -1.f;
++    }
++    return {n_cam.x, n_cam.y, n_cam.z, cam_pose.get_translation().z};
+ }
+ 
+ Matrix3x3 CamUtils::planeToHorizontalRotation(const std::vector<float>& plane) {
+diff --git a/utils/cam_pose/cam_pose.h b/utils/cam_pose/cam_pose.h
+index 1d7f13e..5b6650a 100644
+--- a/utils/cam_pose/cam_pose.h
++++ b/utils/cam_pose/cam_pose.h
+@@ -89,6 +89,7 @@ public:
+     static std::optional<point_2d> projectWithDepth(float px, float py, float depth,
+                                                     const CamPose& cam_pose);
+     static Matrix3x3 planeToHorizontalRotation(const std::vector<float>& plane);
++    static std::vector<float> kinematicGroundPlane(const CamPose& cam_pose);
+     // Project points in a coordinate system with (0,0) in the center of the neck joint into the
+     // image.
+     static std::optional<point_2d> neckToCam(point_3d p, const YawPitch& head_pos);
+diff --git a/utils/pub_sub/map_store.h b/utils/pub_sub/map_store.h
+index 04b05f8..24e38d4 100644
+--- a/utils/pub_sub/map_store.h
++++ b/utils/pub_sub/map_store.h
+@@ -25,6 +25,25 @@ public:
+         return std::nullopt;
+     }
+ 
++    std::optional<Value> get_nearest(const Key& key) {
++        std::unique_lock<std::mutex> lock(mtx);
++        if (data.empty()) {
++            return std::nullopt;
++        }
++        auto it = data.lower_bound(key);
++        if (it == data.begin()) {
++            return it->second;
++        }
++        if (it == data.end()) {
++            return std::prev(it)->second;
++        }
++        auto prev_it = std::prev(it);
++        if ((key - prev_it->first) <= (it->first - key)) {
++            return prev_it->second;
++        }
++        return it->second;
++    }
++
+     bool contains(const Key& key) {
+         std::unique_lock<std::mutex> lock(mtx);
+         return data.find(key) != data.end();
+diff --git a/vision/base_detector.h b/vision/base_detector.h
+index 476840c..895cbb6 100644
+--- a/vision/base_detector.h
++++ b/vision/base_detector.h
+@@ -3,7 +3,11 @@
+ #include <color.h>
+ #include <pub_sub/object_hypothesis.h>
+ #include <range_check.h>
++#if defined(__ARM_NEON) || defined(__aarch64__)
+ #include <arm_neon.h>
++#else
++#include <simde/arm/neon.h>
++#endif
+ 
+ #include <chrono>
+ #include <cmath>
+diff --git a/vision/booster_vision/CMakeLists.txt b/vision/booster_vision/CMakeLists.txt
+index d67657b..e1affbc 100644
+--- a/vision/booster_vision/CMakeLists.txt
++++ b/vision/booster_vision/CMakeLists.txt
+@@ -1,17 +1,24 @@
+ cmake_minimum_required(VERSION 3.22)
+ 
+-project(vision_booster_vision) # Add CUDA to the project languages
++project(vision_booster_vision)
+ 
+ find_package(OpenCV REQUIRED)
+ 
+-if (${ROBOT_MODEL} STREQUAL "k1")
+-  add_subdirectory(trt_6.2)
+-elseif(${ROBOT_MODEL} STREQUAL "t1")
+-  add_subdirectory(trt_6.2)
+-elseif(${ROBOT_MODEL} STREQUAL "k1d")
+-  add_subdirectory(trt_6.2)
+-elseif(${ROBOT_MODEL} STREQUAL "k1z")
+-  add_subdirectory(trt_6.2)
++if(DETECTOR_BACKEND STREQUAL "ort")
++  # x86 / Booster Studio: ONNX Runtime CPU backend, no CUDA and no TensorRT.
++  add_subdirectory(ort)
++  set(DETECT_LIB ort_detect)
++else()
++  if (${ROBOT_MODEL} STREQUAL "k1")
++    add_subdirectory(trt_6.2)
++  elseif(${ROBOT_MODEL} STREQUAL "t1")
++    add_subdirectory(trt_6.2)
++  elseif(${ROBOT_MODEL} STREQUAL "k1d")
++    add_subdirectory(trt_6.2)
++  elseif(${ROBOT_MODEL} STREQUAL "k1z")
++    add_subdirectory(trt_6.2)
++  endif()
++  set(DETECT_LIB trt_detect)
+ endif()
+ 
+ add_library(vision_booster_vision
+@@ -26,11 +33,13 @@ target_include_directories(vision_booster_vision PUBLIC
+ )
+ 
+ target_link_libraries(vision_booster_vision PUBLIC
+-  trt_detect
++  ${DETECT_LIB}
+   ${OpenCV_LIBS}
+ )
+ 
+-if (${ROBOT_MODEL} STREQUAL "k1")
++if(DETECTOR_BACKEND STREQUAL "ort")
++  target_compile_definitions(vision_booster_vision PUBLIC DETECTOR_BACKEND_ORT)
++elseif (${ROBOT_MODEL} STREQUAL "k1")
+   target_compile_definitions(vision_booster_vision PUBLIC TRT_6_2)
+ elseif(${ROBOT_MODEL} STREQUAL "t1")
+   target_compile_definitions(vision_booster_vision PUBLIC TRT_6_2)
+diff --git a/vision/booster_vision/config.h b/vision/booster_vision/config.h
+index 26d18b9..5cb62f5 100644
+--- a/vision/booster_vision/config.h
++++ b/vision/booster_vision/config.h
+@@ -33,7 +33,11 @@ struct CameraConfig {
+ };
+ 
+ struct DetectionModelConfig {
+-#if defined(TRT_6_0)
++#if defined(DETECTOR_BACKEND_ORT)
++    // ONNX Runtime backend (Booster Studio simulation).  HYWK_DET_MODEL
++    // overrides this at runtime.
++    std::string model_path = "/root/workspace/hywk/models/s1_720v3_best.onnx";
++#elif defined(TRT_6_0)
+     std::string model_path = "/home/booster/etc/booster_vision/best_orin_6.0.engine";
+ #else
+ //TRT_6_2
+diff --git a/vision/booster_vision/detector.cpp b/vision/booster_vision/detector.cpp
+index 0fa81cb..48a0857 100644
+--- a/vision/booster_vision/detector.cpp
++++ b/vision/booster_vision/detector.cpp
+@@ -3,7 +3,9 @@
+ #include <stdexcept>
+ #include <filesystem>
+ 
+-#if defined(TRT_6_0)
++#if defined(DETECTOR_BACKEND_ORT)
++#include "ort/impl.h"
++#elif defined(TRT_6_0)
+ #include "trt_6.0/impl.h"
+ #elif defined(TRT_6_2)
+ #include "trt_6.2/impl.h"
+@@ -22,9 +24,14 @@ std::shared_ptr<YoloV8Detector> YoloV8Detector::CreateYoloV8Detector() {
+         std::string model_path = config.detection_model.model_path;
+         float conf_thresh = config.detection_model.confidence_threshold;
+ 
++#if defined(DETECTOR_BACKEND_ORT)
++        return std::shared_ptr<YoloV8Detector>(new YoloV8DetectorORT(model_path, conf_thresh));
++#elif defined(TRT_6_0) || defined(TRT_6_2)
+         return std::shared_ptr<YoloV8Detector>(new YoloV8DetectorTRT(model_path, conf_thresh));
+-        //return std::shared_ptr<YoloV8Detector>(new YoloV8DetectorTRT(model_path, conf_thresh));
+-        //return nullptr;
++#else
++        std::cerr << "No detector backend compiled in" << std::endl;
++        return nullptr;
++#endif
+     } catch (const std::exception &e) {
+         std::cerr << e.what() << std::endl;
+         return nullptr;
+diff --git a/vision/booster_vision/ort/CMakeLists.txt b/vision/booster_vision/ort/CMakeLists.txt
+new file mode 100644
+index 0000000..10e1c06
+--- /dev/null
++++ b/vision/booster_vision/ort/CMakeLists.txt
+@@ -0,0 +1,34 @@
++cmake_minimum_required(VERSION 3.22)
++
++project(ort_detect LANGUAGES CXX)
++
++find_package(OpenCV REQUIRED)
++
++add_library(ort_detect
++    impl.h
++    impl.cpp
++)
++
++target_include_directories(ort_detect PUBLIC
++    ${CMAKE_CURRENT_SOURCE_DIR}
++    ${CMAKE_PREFIX_PATH}/include
++    ${OpenCV_INCLUDE_DIRS}
++)
++
++target_link_libraries(ort_detect PUBLIC
++    vision_pub_sub
++    loguru
++    time
++    real_time
++    ${OpenCV_LIBS}
++    ${CMAKE_PREFIX_PATH}/lib/libonnxruntime.so
++    ${CMAKE_DL_LIBS}
++)
++
++set_target_properties(ort_detect PROPERTIES POSITION_INDEPENDENT_CODE ON)
++target_compile_features(ort_detect PRIVATE cxx_std_20)
++
++# Offline equivalence tool (see sim/tools/det_compare.py).
++add_executable(ort_det_check det_check.cpp)
++target_link_libraries(ort_det_check PRIVATE ort_detect real_time loguru ${OpenCV_LIBS})
++target_compile_features(ort_det_check PRIVATE cxx_std_20)
+diff --git a/vision/booster_vision/ort/det_check.cpp b/vision/booster_vision/ort/det_check.cpp
+new file mode 100644
+index 0000000..e7ecb34
+--- /dev/null
++++ b/vision/booster_vision/ort/det_check.cpp
+@@ -0,0 +1,145 @@
++// Offline equivalence check for the ONNX Runtime detector backend.
++//
++// Loads s1_720v2_best.onnx through YoloV8DetectorORT (same PreProcess /
++// PostProcess code the firmware uses) and writes one JSON line per image:
++//
++//   {"file": "...", "detections": [{"class_id": 0, "confidence": 0.83,
++//                                   "x": 100, "y": 200, "w": 12, "h": 14}, ...]}
++//
++// sim/tools/det_compare.py runs the same model through firmware_equiv.py and
++// compares classes and IoU.
++
++#include <algorithm>
++#include <cctype>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <string>
++#include <vector>
++
++#include <opencv2/opencv.hpp>
++
++#include "impl.h"
++
++namespace fs = std::filesystem;
++
++namespace {
++
++bool is_image(const fs::path& p) {
++    std::string ext = p.extension().string();
++    std::transform(ext.begin(), ext.end(), ext.begin(),
++                   [](unsigned char c) { return std::tolower(c); });
++    return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp";
++}
++
++std::string escape(const std::string& s) {
++    std::string out;
++    for (char c : s) {
++        if (c == '"' || c == '\\')
++            out.push_back('\\');
++        out.push_back(c);
++    }
++    return out;
++}
++
++void usage(const char* argv0) {
++    std::cerr << "usage: " << argv0 << " MODEL.onnx IMAGE_DIR [--limit N] [--out FILE]\n";
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++    if (argc < 3) {
++        usage(argv[0]);
++        return 1;
++    }
++
++    const std::string model = argv[1];
++    const fs::path image_dir = argv[2];
++    int limit = -1;
++    std::string out_path;
++    std::string dump_output;
++
++    for (int i = 3; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--limit") == 0 && i + 1 < argc) {
++            limit = std::atoi(argv[++i]);
++        } else if (std::strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
++            out_path = argv[++i];
++        } else if (std::strcmp(argv[i], "--dump-output") == 0 && i + 1 < argc) {
++            // Debug: dump the raw softmax-free output0 [1,13,8400] of the first
++            // image so the post-processing can be compared independently.
++            dump_output = argv[++i];
++        } else {
++            usage(argv[0]);
++            return 1;
++        }
++    }
++
++    std::vector<fs::path> files;
++    for (const auto& entry : fs::directory_iterator(image_dir)) {
++        if (entry.is_regular_file() && is_image(entry.path())) {
++            files.push_back(entry.path());
++        }
++    }
++    std::sort(files.begin(), files.end());
++    if (limit >= 0 && static_cast<int>(files.size()) > limit) {
++        files.resize(static_cast<size_t>(limit));
++    }
++    if (files.empty()) {
++        std::cerr << "no images in " << image_dir << "\n";
++        return 1;
++    }
++
++    YoloV8DetectorORT detector(model, 0.2f);
++
++    std::ofstream file_out;
++    std::ostream* out = &std::cout;
++    if (!out_path.empty()) {
++        file_out.open(out_path);
++        if (!file_out) {
++            std::cerr << "cannot open " << out_path << "\n";
++            return 1;
++        }
++        out = &file_out;
++    }
++
++    int processed = 0;
++    for (const auto& path : files) {
++        cv::Mat bgr = cv::imread(path.string(), cv::IMREAD_COLOR);
++        if (bgr.empty()) {
++            std::cerr << "skip (unreadable): " << path << "\n";
++            continue;
++        }
++        if (bgr.cols != 1280 || bgr.rows > 800) {
++            std::cerr << "skip (size " << bgr.cols << "x" << bgr.rows << "): " << path << "\n";
++            continue;
++        }
++
++        cv::Mat bgra;
++        cv::cvtColor(bgr, bgra, cv::COLOR_BGR2BGRA);
++
++        if (!dump_output.empty() && processed == 0) {
++            detector.DebugDumpOutput(bgra, dump_output);
++        }
++
++        auto detections = detector.Inference(bgra);
++
++        *out << "{\"file\":\"" << escape(path.filename().string()) << "\",\"detections\":[";
++        for (size_t i = 0; i < detections.size(); ++i) {
++            const auto& d = detections[i];
++            if (i)
++                *out << ",";
++            *out << "{\"class_id\":" << d.class_id << ",\"confidence\":" << d.confidence
++                 << ",\"x\":" << d.bbox.x << ",\"y\":" << d.bbox.y << ",\"w\":" << d.bbox.width
++                 << ",\"h\":" << d.bbox.height << "}";
++        }
++        *out << "]}\n";
++        processed++;
++    }
++
++    std::cerr << "processed " << processed << " images\n";
++    return 0;
++}
+diff --git a/vision/booster_vision/ort/impl.cpp b/vision/booster_vision/ort/impl.cpp
+new file mode 100644
+index 0000000..59724cb
+--- /dev/null
++++ b/vision/booster_vision/ort/impl.cpp
+@@ -0,0 +1,416 @@
++#include "impl.h"
++
++#include <algorithm>
++#include <array>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <loguru.hpp>
++#include <opencv2/opencv.hpp>
++#include <stdexcept>
++
++#include "robot_time.h"
++
++namespace {
++
++bool ends_with(const std::string& value, const std::string& suffix) {
++    return value.size() >= suffix.size() &&
++           value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
++}
++
++}  // namespace
++
++YoloV8DetectorORT::YoloV8DetectorORT(const std::string& path, const float& conf)
++    : booster_vision::YoloV8Detector(path, conf) {
++    Init(path);
++}
++
++YoloV8DetectorORT::~YoloV8DetectorORT() = default;
++
++void YoloV8DetectorORT::Init(std::string model_path) {
++    // The deployment path differs between the Studio container and a real
++    // robot, so HYWK_DET_MODEL always wins.
++    if (const char* env_model = getenv("HYWK_DET_MODEL"); env_model && *env_model) {
++        model_path_ = env_model;
++    } else {
++        model_path_ = model_path;
++    }
++
++    if (!ends_with(model_path_, ".onnx")) {
++        throw std::runtime_error("incorrect model name (expected .onnx): " + model_path_);
++    }
++
++    Ort::SessionOptions options;
++    options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
++    // One inference per frame; keeping threads low avoids oversubscription with
++    // the rest of the vision pipeline.
++    if (const char* threads = getenv("HYWK_ORT_THREADS"); threads && *threads) {
++        options.SetIntraOpNumThreads(std::atoi(threads));
++    } else {
++        options.SetIntraOpNumThreads(4);
++    }
++
++    session_ = Ort::Session(env_, model_path_.c_str(), options);
++
++    Ort::AllocatorWithDefaultOptions allocator;
++    if (session_.GetInputCount() != 1 || session_.GetOutputCount() != 1) {
++        throw std::runtime_error("expected exactly one model input and output");
++    }
++
++    // Keep the names alive for the lifetime of the session (Run takes char*).
++    auto input_name = session_.GetInputNameAllocated(0, allocator);
++    auto output_name = session_.GetOutputNameAllocated(0, allocator);
++    input_names_.clear();
++    output_names_.clear();
++    input_names_.push_back(input_name.release());
++    output_names_.push_back(output_name.release());
++
++    input_shape_ = session_.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
++    output_shape_ = session_.GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
++
++    if (input_shape_.size() != 4 || input_shape_[1] != 3) {
++        throw std::runtime_error("model input is not [1,3,H,W]");
++    }
++
++    std::cout << "YoloV8DetectorORT: model " << model_path_ << "\n  input " << input_shape_[0]
++              << "x" << input_shape_[1] << "x" << input_shape_[2] << "x" << input_shape_[3]
++              << "\n  output " << output_shape_[0] << "x" << output_shape_[1] << "x"
++              << output_shape_[2] << std::endl;
++    LOG_F(INFO, "YoloV8DetectorORT: model %s, input %dx%dx%dx%d", model_path_.c_str(),
++          (int)input_shape_[0], (int)input_shape_[1], (int)input_shape_[2],
++          (int)input_shape_[3]);
++
++    input_buff_.assign(static_cast<size_t>(input_shape_[0] * input_shape_[1] *
++                                           input_shape_[2] * input_shape_[3]),
++                       0.f);
++    output_buff_.assign(static_cast<size_t>(output_shape_[0] * output_shape_[1] *
++                                            output_shape_[2]),
++                        0.f);
++}
++
++booster_vision::Detections YoloV8DetectorORT::proceed(uint8_t* img_raw) {
++    cv::Mat img = cv::Mat(CAMERA_HEIGHT, CAMERA_WIDTH, CV_8UC4, img_raw);
++
++    std::vector<booster_vision::DetectionRes> det_res = Inference(img);
++    booster_vision::Detections detections;
++
++    for (auto& res : det_res) {
++        switch (res.class_id) {
++            case 0: detections.ball.push_back(res); break;
++            case 1: detections.goalpost.push_back(res); break;
++            case 2: detections.person.push_back(res); break;
++            case 3: detections.lcross.push_back(res); break;
++            case 4: detections.tcross.push_back(res); break;
++            case 5: detections.xcross.push_back(res); break;
++            case 6: detections.penaltypoint.push_back(res); break;
++            case 7: detections.opponent.push_back(res); break;
++            case 8: detections.brmarker.push_back(res); break;
++        }
++    }
++    return detections;
++}
++
++std::vector<booster_vision::DetectionRes> YoloV8DetectorORT::Inference(const cv::Mat& img) {
++    static int inference_count = 0;
++    static int64_t preprocess_time_acc = 0;
++    static int64_t inference_exec_time_acc = 0;
++    static int64_t postprocess_time_acc = 0;
++    static int64_t total_time_acc = 0;
++    static int64_t last_inference_log_time = time_us();
++
++    int64_t total_start_time = time_us();
++    std::vector<float> factors;
++    int64_t start_time = time_us();
++    if (!PreProcess(img, factors)) {
++        return {};
++    }
++    preprocess_time_acc += time_us() - start_time;
++
++    start_time = time_us();
++    std::array<int64_t, 4> shape{input_shape_[0], input_shape_[1], input_shape_[2],
++                                 input_shape_[3]};
++    Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
++            memory_info_, input_buff_.data(), input_buff_.size(), shape.data(), shape.size());
++
++    std::vector<Ort::Value> outputs;
++    try {
++        outputs = session_.Run(Ort::RunOptions{nullptr}, input_names_.data(), &input_tensor, 1,
++                               output_names_.data(), 1);
++    } catch (const Ort::Exception& e) {
++        LOG_F(ERROR, "YoloV8DetectorORT: inference failed: %s", e.what());
++        return {};
++    }
++    inference_exec_time_acc += time_us() - start_time;
++
++    const float* out = outputs[0].GetTensorData<float>();
++    std::memcpy(output_buff_.data(), out, output_buff_.size() * sizeof(float));
++
++    img_width_ = img.cols;
++    img_height_ = img.rows;
++    start_time = time_us();
++    std::vector<booster_vision::DetectionRes> results = PostProcess(factors);
++    postprocess_time_acc += time_us() - start_time;
++
++    total_time_acc += time_us() - total_start_time;
++
++    inference_count++;
++    int64_t now = time_us();
++    if (now - last_inference_log_time > 1'000'000) {
++        if (inference_count > 0) {
++            LOG_F(1,
++                  "yolov8-ort avg times (ms): total: %.2f, preprocess: %.2f, inference_exec: "
++                  "%.2f, postprocess: %.2f, fps: %d",
++                  total_time_acc / (float)inference_count / 1000.f,
++                  preprocess_time_acc / (float)inference_count / 1000.f,
++                  inference_exec_time_acc / (float)inference_count / 1000.f,
++                  postprocess_time_acc / (float)inference_count / 1000.f, inference_count);
++        }
++        last_inference_log_time += 1'000'000;
++        inference_count = 0;
++        preprocess_time_acc = 0;
++        inference_exec_time_acc = 0;
++        postprocess_time_acc = 0;
++        total_time_acc = 0;
++    }
++
++    return results;
++}
++
++void YoloV8DetectorORT::DebugDumpOutput(const cv::Mat& img, const std::string& path) {
++    std::vector<float> factors;
++    if (!PreProcess(img, factors)) {
++        return;
++    }
++    std::array<int64_t, 4> shape{input_shape_[0], input_shape_[1], input_shape_[2],
++                                 input_shape_[3]};
++    Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
++            memory_info_, input_buff_.data(), input_buff_.size(), shape.data(), shape.size());
++    auto outputs = session_.Run(Ort::RunOptions{nullptr}, input_names_.data(), &input_tensor, 1,
++                                output_names_.data(), 1);
++    std::ofstream bin(path, std::ios::binary);
++    bin.write(reinterpret_cast<const char*>(input_buff_.data()),
++              static_cast<std::streamsize>(input_buff_.size() * sizeof(float)));
++    bin.write(reinterpret_cast<const char*>(outputs[0].GetTensorData<float>()),
++              static_cast<std::streamsize>(output_buff_.size() * sizeof(float)));
++    std::cerr << "dumped tensor+output0 to " << path << "\n";
++}
++
++bool YoloV8DetectorORT::PreProcess(const cv::Mat& img, std::vector<float>& factors) {
++    if (img.cols != 1280 || img.rows > 800) {
++        LOG_F(ERROR, "Image size is not 1280x<=800, but %dx%d", img.cols, img.rows);
++        exit(1);
++    }
++    if (img.channels() != 4) {
++        LOG_F(ERROR, "Image channels is not 4, but %d", img.channels());
++        exit(1);
++    }
++
++    const int target_w = static_cast<int>(input_shape_[3]);
++    const int target_h = static_cast<int>(input_shape_[2]);
++
++    const int src_w = img.cols;
++    const int src_h = img.rows;
++
++    // 2x2 box downscale of 1280x720 gives 640x360; the 640x640 network input is
++    // filled top-aligned, the remaining rows stay zero (calloc'ed buffer).
++    const int new_w = 640;
++    const int new_h = 400;
++
++    factors.clear();
++    factors.emplace_back(static_cast<float>(src_w) / new_w);
++    factors.emplace_back(static_cast<float>(new_h * 2) / new_h);
++
++    float* r_plane = input_buff_.data();
++    float* g_plane = input_buff_.data() + target_w * target_h;
++    float* b_plane = input_buff_.data() + 2 * target_w * target_h;
++
++    const uchar* src_data = img.data;
++
++    for (int y = 0; y < new_h; ++y) {
++        for (int x = 0; x < new_w; ++x) {
++            const int src_x = x * 2;
++            const int src_y = y * 2;
++            const int dst_idx = y * target_w + x;
++
++            // Original code compared src_y against CAMERA_WIDTH, which reads
++            // rows 720..799 of the 1280x720 frame (data_yuv garbage).  Compare
++            // against the image height and zero-fill instead.
++            if (src_y + 1 >= src_h || src_x + 1 >= src_w) {
++                r_plane[dst_idx] = 0;
++                g_plane[dst_idx] = 0;
++                b_plane[dst_idx] = 0;
++                continue;
++            }
++
++            const uchar* p1 = src_data + (src_y * src_w + src_x) * 4;
++            const uchar* p2 = src_data + (src_y * src_w + src_x + 1) * 4;
++            const uchar* p3 = src_data + ((src_y + 1) * src_w + src_x) * 4;
++            const uchar* p4 = src_data + ((src_y + 1) * src_w + src_x + 1) * 4;
++
++            // data_bgra is BGRA.
++            float b_avg = ((p1[0] >> 2) + (p2[0] >> 2) + (p3[0] >> 2) + (p4[0] >> 2));
++            float g_avg = ((p1[1] >> 2) + (p2[1] >> 2) + (p3[1] >> 2) + (p4[1] >> 2));
++            float r_avg = ((p1[2] >> 2) + (p2[2] >> 2) + (p3[2] >> 2) + (p4[2] >> 2));
++
++#ifdef DETECTOR_INPUT_RGB
++            // The training pipeline (Ultralytics) saw RGB.  The original
++            // TensorRT backend wrote B into the first plane by mistake.
++            r_plane[dst_idx] = r_avg * (1.f / 255.f);
++            g_plane[dst_idx] = g_avg * (1.f / 255.f);
++            b_plane[dst_idx] = b_avg * (1.f / 255.f);
++#else
++            r_plane[dst_idx] = b_avg * (1.f / 255.f);
++            g_plane[dst_idx] = g_avg * (1.f / 255.f);
++            b_plane[dst_idx] = r_avg * (1.f / 255.f);
++#endif
++        }
++    }
++
++    return true;
++}
++
++std::vector<booster_vision::DetectionRes> YoloV8DetectorORT::PostProcess(
++        const std::vector<float>& factors) {
++    // Verbatim copy of YoloV8DetectorTRT::PostProcess (confidence 0.2, separate
++    // ball NMS, NMS 0.25/0.4, boxes smaller than 3 px dropped).
++    const int outputSize = static_cast<int>(output_shape_[1]);
++    cv::Mat outputs(outputSize, 8400, CV_32F, output_buff_.data());
++
++    std::vector<int> class_ids;
++    std::vector<float> confidences;
++    std::vector<cv::Rect> boxes;
++    const int class_num = outputSize - 4;
++    int rows = outputs.size[0];
++    int dimensions = outputs.size[1];
++
++    if (dimensions > rows) {
++        rows = outputs.size[1];
++        dimensions = outputs.size[0];
++
++        outputs = outputs.reshape(1, dimensions);
++        cv::transpose(outputs, outputs);
++    }
++
++    float* data = (float*)outputs.data;
++    for (int i = 0; i < rows; ++i) {
++        // Index the row explicitly.  The original TensorRT code advanced a
++        // pointer with `data += dimensions` at the end of the loop body, but
++        // several `continue` statements (out-of-range boxes) skip that
++        // increment, so the parser desynchronises and silently drops half of
++        // the detections on frames with edge-clipped boxes.
++        float* row = data + static_cast<size_t>(i) * dimensions;
++        float* classes_scores = row + 4;
++
++        cv::Mat scores(1, class_num - 1, CV_32FC1, classes_scores + 1);
++        cv::Point class_id;
++        double maxClassScore;
++        int ball_id = 0;
++        double ballClassScore;
++
++        ballClassScore = classes_scores[0];
++
++        minMaxLoc(scores, 0, &maxClassScore, 0, &class_id);
++
++        if (maxClassScore > confidence_) {
++            float x = row[0];
++            float y = row[1];
++            float w = row[2];
++            float h = row[3];
++
++            int left = int((x - 0.5 * w) * factors[0]);
++            int top = int((y - 0.5 * h) * factors[1]);
++
++            int width = int(w * factors[0]);
++            int height = int(h * factors[1]);
++
++            if (left < 0 || left > img_width_ - 1)
++                continue;
++            if (top < 0 || top > img_height_ - 1)
++                continue;
++
++            int right = std::min(img_width_ - 1, left + width);
++            int bottom = std::min(img_height_ - 1, top + height);
++            width = right - left;
++            height = bottom - top;
++            if (width < 3 || height < 3)
++                continue;
++
++            boxes.push_back(cv::Rect(left, top, width, height));
++            confidences.push_back(maxClassScore);
++            class_ids.push_back(class_id.x + 1);
++        }
++        if (ballClassScore > confidence_) {
++            float x = row[0];
++            float y = row[1];
++            float w = row[2];
++            float h = row[3];
++
++            int left = int((x - 0.5 * w) * factors[0]);
++            int top = int((y - 0.5 * h) * factors[1]);
++
++            int width = int(w * factors[0]);
++            int height = int(h * factors[1]);
++
++            if (left < 0 || left > img_width_ - 1)
++                continue;
++            if (top < 0 || top > img_height_ - 1)
++                continue;
++
++            int right = std::min(img_width_ - 1, left + width);
++            int bottom = std::min(img_height_ - 1, top + height);
++            width = right - left;
++            height = bottom - top;
++            if (width < 3 || height < 3)
++                continue;
++
++            boxes.push_back(cv::Rect(left, top, width, height));
++            confidences.push_back(ballClassScore);
++            class_ids.push_back(ball_id);
++        }
++
++    }
++
++    std::vector<int> no_ball_nms_result;
++    std::vector<int> ball_nms_result;
++    std::vector<int> ball_class_ids;
++    std::vector<float> ball_confidences;
++    std::vector<cv::Rect> ball_boxes;
++    std::vector<int> no_ball_class_ids;
++    std::vector<float> no_ball_confidences;
++    std::vector<cv::Rect> no_ball_boxes;
++
++    for (size_t i = 0; i < class_ids.size(); ++i) {
++        if (class_ids[i] == 0) {
++            ball_class_ids.push_back(class_ids[i]);
++            ball_confidences.push_back(confidences[i]);
++            ball_boxes.push_back(boxes[i]);
++        } else {
++            no_ball_class_ids.push_back(class_ids[i]);
++            no_ball_confidences.push_back(confidences[i]);
++            no_ball_boxes.push_back(boxes[i]);
++        }
++    }
++
++    cv::dnn::NMSBoxes(no_ball_boxes, no_ball_confidences, 0.25, 0.4, no_ball_nms_result);
++    cv::dnn::NMSBoxes(ball_boxes, ball_confidences, 0.25, 0.4, ball_nms_result);
++
++    std::vector<booster_vision::DetectionRes> detections{};
++    for (unsigned long i = 0; i < no_ball_nms_result.size(); ++i) {
++        int idx = no_ball_nms_result[i];
++        booster_vision::DetectionRes result;
++        result.class_id = no_ball_class_ids[idx];
++        result.confidence = no_ball_confidences[idx];
++        result.bbox = no_ball_boxes[idx];
++        detections.push_back(result);
++    }
++    for (unsigned long i = 0; i < ball_nms_result.size(); ++i) {
++        int idx = ball_nms_result[i];
++        booster_vision::DetectionRes result;
++        result.class_id = ball_class_ids[idx];
++        result.confidence = ball_confidences[idx];
++        result.bbox = ball_boxes[idx];
++        detections.push_back(result);
++    }
++    return detections;
++}
+diff --git a/vision/booster_vision/ort/impl.h b/vision/booster_vision/ort/impl.h
+new file mode 100644
+index 0000000..e495f19
+--- /dev/null
++++ b/vision/booster_vision/ort/impl.h
+@@ -0,0 +1,52 @@
++#pragma once
++
++#include <onnxruntime_cxx_api.h>
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "../detector.h"
++
++/**
++ * YOLOv8 detector on top of ONNX Runtime (CPU).
++ *
++ * Same interface as YoloV8DetectorTRT.  Differences:
++ *  - the model is s1_720v2_best.onnx ([1,3,640,640] -> [1,13,8400]);
++ *  - PreProcess feeds RGB (training used RGB) unless DETECTOR_INPUT_RGB is
++ *    turned off, and it zero-fills rows outside the source image instead of
++ *    reading past the buffer (the original `src_y >= CAMERA_WIDTH` bug);
++ *  - PostProcess is a verbatim copy of the TensorRT implementation, so the
++ *    thresholds and the separate ball NMS stay identical.
++ */
++class YoloV8DetectorORT : public booster_vision::YoloV8Detector {
++public:
++    YoloV8DetectorORT(const std::string& path, const float& conf);
++    ~YoloV8DetectorORT() override;
++
++    void Init(std::string model_path) override;
++    std::vector<booster_vision::DetectionRes> Inference(const cv::Mat& img) override;
++    booster_vision::Detections proceed(uint8_t* img_raw) override;
++
++    // Test helper: run PreProcess + session.Run and write output0 to a .bin file.
++    void DebugDumpOutput(const cv::Mat& img, const std::string& path);
++
++private:
++    bool PreProcess(const cv::Mat& img, std::vector<float>& factors);
++    std::vector<booster_vision::DetectionRes> PostProcess(const std::vector<float>& factors);
++
++    Ort::Env env_{ORT_LOGGING_LEVEL_WARNING, "hywk-yolov8"};
++    Ort::Session session_{nullptr};
++    Ort::MemoryInfo memory_info_{Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)};
++
++    std::vector<const char*> input_names_{"images"};
++    std::vector<const char*> output_names_{"output0"};
++    std::vector<int64_t> input_shape_;
++    std::vector<int64_t> output_shape_;
++
++    std::vector<float> input_buff_;
++    std::vector<float> output_buff_;
++
++    int img_width_ = 0;
++    int img_height_ = 0;
++};
+diff --git a/vision/htwk_vision.cpp b/vision/htwk_vision.cpp
+index d4d2c79..5826d37 100644
+--- a/vision/htwk_vision.cpp
++++ b/vision/htwk_vision.cpp
+@@ -6,6 +6,7 @@
+ #include <pub_sub/vision_pub_sub.h>
+ 
+ #include <array>
++#include <cmath>
+ #include <cstdint>
+ #include <opencv2/highgui.hpp>
+ #include <opencv2/opencv.hpp>
+@@ -198,23 +199,106 @@ void HTWKVision::proceed(const std::shared_ptr<Image> img) {
+     auto plane = scheduler.addTask(
+             [&]() {
+                 int64_t plane_start_time = time_us();
+-                img->cam_pose_ptr->plane =
+-                        estimate_plane_ransac(img->data_depth_m.data(), img->WIDTH, img->HEIGHT,
+-                                              img->fx, img->fy, img->cx, img->cy);
+-                float a = img->cam_pose_ptr->plane[0];
+-                float b = img->cam_pose_ptr->plane[1];
+-                float c = img->cam_pose_ptr->plane[2];
+-                float d = img->cam_pose_ptr->plane[3];
+-
+-                // Distance from origin (0,0,0) to plane ax+by+cz+d=0
+-                float distance = std::abs(d) / std::sqrt(a * a + b * b + c * c);
+-                // TODO: get expected height from somewhere
++                static std::vector<float> last_good_plane;
++                static int64_t last_good_plane_time = 0;
++                static float last_good_head_pitch = 0.0f;
++                static float last_good_head_yaw = 0.0f;
++                static const bool force_kinematic = getenv("HYWK_FORCE_KINEMATIC_PLANE") != nullptr;
++
++                std::vector<float> new_plane(4, 0.0f);
++                float a = 0.0f, b = 0.0f, c = 0.0f, d = 0.0f;
++                float distance = std::numeric_limits<float>::quiet_NaN();
+                 float cam_height = img->cam_pose_ptr->get_translation().z;
+-                if (distance < cam_height - 0.10 || distance > cam_height + 0.10) {
+-                    img->cam_pose_ptr->plane = {};
++                int inliers = 0;
++                bool plane_ok = false;
++
++                if (!force_kinematic) {
++                    new_plane = estimate_plane_ransac(img->data_depth_m.data(), img->DEPTH_WIDTH,
++                                                      img->DEPTH_HEIGHT, img->fx, img->fy, img->cx,
++                                                      img->cy);
++                    a = new_plane[0];
++                    b = new_plane[1];
++                    c = new_plane[2];
++                    d = new_plane[3];
++
++                    // Distance from origin (0,0,0) to plane ax+by+cz+d=0
++                    distance = std::abs(d) / std::sqrt(a * a + b * b + c * c);
++#ifdef STUDIO_SIM_CAMERA
++                    // Keep depth RANSAC active down to ~56 deg head pitch instead of switching
++                    // to static standing kinematicGroundPlane around 37 deg.
++                    const bool horizontal = std::isfinite(c) && std::fabs(c) >= 0.55f;
++#else
++                    const bool horizontal = std::isfinite(c) && std::fabs(c) >= 0.80f;
++#endif
++                    const bool distance_ok = std::isfinite(distance) &&
++                                             distance > cam_height - 0.10f &&
++                                             distance < cam_height + 0.10f;
++
++                    if (horizontal && distance_ok) {
++                        for (int y = 0; y < img->HEIGHT; y += 5) {
++                            for (int x = 0; x < img->WIDTH; x += 5) {
++                                const float z = img->data_depth_m[y * img->WIDTH + x];
++                                if (!(z > 0.1f && z < 6.0f)) {
++                                    continue;
++                                }
++                                // estimate_plane_ransac fits in its "world" frame
++                                // (x = cam_z, y = -cam_x, z = -cam_y), not in
++                                // camera coordinates; count inliers in that frame.
++                                const float cam_x = (x - img->cx) / img->fx * z;
++                                const float cam_y = (y - img->cy) / img->fy * z;
++                                const float wx = z;
++                                const float wy = -cam_x;
++                                const float wz = -cam_y;
++                                if (std::fabs(a * wx + b * wy + c * wz + d) < 0.05f) {
++                                    ++inliers;
++                                }
++                            }
++                        }
++                    }
++                    plane_ok = horizontal && distance_ok && inliers >= 200;
++                }
++
++                const char* plane_src = "none";
++                if (plane_ok) {
++                    last_good_plane = new_plane;
++                    last_good_plane_time = time_us();
++                    last_good_head_pitch = img->cam_pose_ptr->head_angles.pitch;
++                    last_good_head_yaw = img->cam_pose_ptr->head_angles.yaw;
++                    img->cam_pose_ptr->plane = new_plane;
++                    img->cam_pose_ptr->rotation =
++                            CamUtils::planeToHorizontalRotation(img->cam_pose_ptr->plane);
++                    plane_src = "ransac";
+                 } else {
++#ifdef STUDIO_SIM_CAMERA
++                    // Never reuse a stale plane across head/body motion in simulation:
++                    // fall back to the exact horizontal ground plane from kinematics.
++                    img->cam_pose_ptr->plane = CamUtils::kinematicGroundPlane(*img->cam_pose_ptr);
+                     img->cam_pose_ptr->rotation =
+                             CamUtils::planeToHorizontalRotation(img->cam_pose_ptr->plane);
++                    plane_src = "kinematic";
++#else
++                    const bool head_still =
++                            std::fabs(img->cam_pose_ptr->head_angles.pitch - last_good_head_pitch) < 0.02f &&
++                            std::fabs(img->cam_pose_ptr->head_angles.yaw - last_good_head_yaw) < 0.02f;
++                    if (!last_good_plane.empty() && head_still &&
++                        time_us() - last_good_plane_time < 250'000) {
++                        img->cam_pose_ptr->plane = last_good_plane;
++                        img->cam_pose_ptr->rotation =
++                                CamUtils::planeToHorizontalRotation(img->cam_pose_ptr->plane);
++                        plane_src = "stale";
++                    } else {
++                        img->cam_pose_ptr->plane = {};
++                    }
++#endif
++                }
++
++                static const bool debug_plane = getenv("HYWK_DEBUG_PLANE") != nullptr;
++                static int64_t last_plane_log = 0;
++                if (debug_plane && time_us() - last_plane_log > 1'000'000) {
++                    last_plane_log = time_us();
++                    LOG_F(INFO,
++                          "plane src=%s a=%.3f b=%.3f c=%.3f dist=%.3f cam_h=%.3f inliers=%d ok=%d",
++                          plane_src, a, b, c, distance, cam_height, inliers, (int)plane_ok);
+                 }
+ 
+                 plane_time_acc += time_us() - plane_start_time;
+diff --git a/vision/integral_image.cpp b/vision/integral_image.cpp
+index 7c91446..aa76683 100644
+--- a/vision/integral_image.cpp
++++ b/vision/integral_image.cpp
+@@ -2,7 +2,11 @@
+ 
+ #include <cstdlib>
+ #include <iostream>
+-#include <arm_neon.h> // ARM NEON intrinsics
++#if defined(__ARM_NEON) || defined(__aarch64__)
++#include <arm_neon.h>  // ARM NEON intrinsics
++#else
++#include <simde/arm/neon.h>  // portable NEON via SIMDe (x86 simulation)
++#endif
+ 
+ namespace htwk {
+ 
+diff --git a/vision/tfliteexecuter/CMakeLists.txt b/vision/tfliteexecuter/CMakeLists.txt
+index a584531..be9d55b 100644
+--- a/vision/tfliteexecuter/CMakeLists.txt
++++ b/vision/tfliteexecuter/CMakeLists.txt
+@@ -16,13 +16,20 @@ target_include_directories(${PROJECT_NAME} PUBLIC
+     ${CMAKE_CURRENT_SOURCE_DIR}
+ )
+ 
++# `clog` is only used by cpuinfo's logging and is not shipped as a separate
++# archive in the x86_64 TFLite build that comes with this repository
++# (vision/tflite/x64).  Link it only when the sysroot actually has it.
++if(TARGET clog)
++  list(APPEND HYWK_TFLITE_EXTRA clog)
++endif()
++
+ target_link_libraries(${PROJECT_NAME} PRIVATE
+     tensorflow-lite
+     XNNPACK
+     ruy
+     pthreadpool
+     cpuinfo
+-    clog
++    ${HYWK_TFLITE_EXTRA}
+     farmhash
+     flatbuffers
+     fft2d_fftsg
