@@ -107,17 +107,11 @@ std::optional<point_2d> CamUtils::project(const point_2d& p_, float height,
         return std::nullopt;
     if (auto p = CamUtils::pixelToPlane(p_.x, p_.y, cam_pose.plane, cam_pose.fx, cam_pose.fy,
                                         cam_pose.cx, cam_pose.cy, height)) {
-#ifdef STUDIO_SIM_CAMERA
         // *p is camera-to-point in the level frame; add the pitch-rotated neck-to-camera
         // lever arm before rotating by head yaw into the body frame.
         const point_3d cam_offset = cam_neck.rotated_y(cam_pose.head_angles.pitch);
         return (cam_pose.rotation.multiply(*p).xy() + cam_offset.xy())
                 .rotated(cam_pose.head_angles.yaw);
-#else
-        // TODO: Properly account for pitch-related changes to the position.
-        return (cam_pose.rotation.multiply(*p).xy() - cam_neck.xy())
-                .rotated(cam_pose.head_angles.yaw);
-#endif
     }
     return std::nullopt;
 }
@@ -185,14 +179,9 @@ std::optional<point_2d> CamUtils::projectWithDepth(float px, float py, float dep
     point_3d cam_dir((px - cam_pose.cx) / cam_pose.fx, (py - cam_pose.cy) / cam_pose.fy, 1.0f);
     point_3d world_dir(cam_dir.z, -cam_dir.x, -cam_dir.y);
     point_3d world_point = world_dir * depth;
-#ifdef STUDIO_SIM_CAMERA
     const point_3d cam_offset = cam_neck.rotated_y(cam_pose.head_angles.pitch);
     return (cam_pose.rotation.multiply(world_point).xy() + cam_offset.xy())
             .rotated(cam_pose.head_angles.yaw);
-#else
-    return (cam_pose.rotation.multiply(world_point).xy() - cam_neck.xy())
-            .rotated(cam_pose.head_angles.yaw);
-#endif
 }
 
 std::vector<float> CamUtils::kinematicGroundPlane(const CamPose& cam_pose) {

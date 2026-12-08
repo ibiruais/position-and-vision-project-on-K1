@@ -83,6 +83,8 @@ vector<Position> LineDefender::selectRole(const point_2d& teamball,
 }
 
 point_2d LineDefender::selectPosition(Roles role, const point_2d& teamball, const Myself& myself) {
+    const float sx = SoccerField::length() / 9.f;
+    const float sy = SoccerField::width() / 6.f;
     Line goal_ball_line(own_goal, teamball);
     Line goal_ball_pseudo_line(own_goal, {teamball.x - 1.f, teamball.y});
     const int ball_side = teamball.y > 0 ? 1 : -1;
@@ -92,34 +94,41 @@ point_2d LineDefender::selectPosition(Roles role, const point_2d& teamball, cons
             p = {SoccerField::length() * -.5f + 0.3f, 0.f};
             break;
         case Roles::BACK_WALL:
-            p = goal_ball_line.p1() + 1.5f * goal_ball_line.u().normalized();
+            p = goal_ball_line.p1() + 1.5f * sx * goal_ball_line.u().normalized();
             break;
         case Roles::FRONT_WALL:
-            if (teamball.x < -2.f) {
-                p.x = clamped_linear_interpolation(teamball.x, -3.8f, -2.78f, -4.5f, -2.f);
-                p.y = clamped_linear_interpolation(teamball.x, 1.2f, 2.08f, -4.5f, -2.f) *
+            if (teamball.x < -2.f * sx) {
+                p.x = clamped_linear_interpolation(teamball.x, -3.8f * sx, -2.78f * sx, -4.5f * sx,
+                                                   -2.f * sx);
+                p.y = clamped_linear_interpolation(teamball.x, 1.2f * sy, 2.08f * sy, -4.5f * sx,
+                                                   -2.f * sx) *
                       ball_side;
             } else {
                 p = goal_ball_line.p2() - 1.f * goal_ball_line.u().normalized();
             }
             break;
         case Roles::SIDE_WALL:
-            if (teamball.x < -2.f) {
-                p.x = clamped_linear_interpolation(teamball.x, -4.f, -3.33f, -4.5f, -2.f);
-                p.y = clamped_linear_interpolation(teamball.x, 2.2f, 2.33f, -4.5f, -2.f) *
+            if (teamball.x < -2.f * sx) {
+                p.x = clamped_linear_interpolation(teamball.x, -4.f * sx, -3.33f * sx, -4.5f * sx,
+                                                   -2.f * sx);
+                p.y = clamped_linear_interpolation(teamball.x, 2.2f * sy, 2.33f * sy, -4.5f * sx,
+                                                   -2.f * sx) *
                       ball_side;
             } else {
                 p = goal_ball_pseudo_line.p2() - .75f * goal_ball_pseudo_line.u().normalized();
             }
             break;
         case Roles::COVER:
-            p = {-2 + min(1.f, abs(thres_cover - max(thres_cover, teamball.x)) / 2),
-                 .5f * ball_side};
+            p = {-2.f * sx + min(1.f, abs(thres_cover - max(thres_cover, teamball.x)) / 2),
+                 .5f * sy * ball_side};
             break;
         case Roles::FRONT_WALL_REL:
-            if (teamball.x < -2.f) {
-                p.x = clamped_linear_interpolation(teamball.x, -3.8f, -2.5f, -4.5f, -2.f);
-                p.y = clamped_linear_interpolation(teamball.x, 1.2f, 2.4f, -4.5f, -2.f) * ball_side;
+            if (teamball.x < -2.f * sx) {
+                p.x = clamped_linear_interpolation(teamball.x, -3.8f * sx, -2.5f * sx, -4.5f * sx,
+                                                   -2.f * sx);
+                p.y = clamped_linear_interpolation(teamball.x, 1.2f * sy, 2.4f * sy, -4.5f * sx,
+                                                   -2.f * sx) *
+                      ball_side;
             } else {
                 Line goal_relBall_line(own_goal, LocalizationUtils::relToAbs(myself.ball->pos_rel,
                                                                              myself.loc.position));
@@ -127,18 +136,19 @@ point_2d LineDefender::selectPosition(Roles role, const point_2d& teamball, cons
             }
             break;
         case Roles::COUNTER:
-            if (teamball.x < -2.f) {
-                p = {-2.f, 2.f * ball_side};
+            if (teamball.x < -2.f * sx) {
+                p = {-2.f * sx, 2.f * sy * ball_side};
             } else {
-                p.x = clamped_linear_interpolation(teamball.x, -2.f, 4.f, -2.0f, 4.5f);
-                p.y = 2.f * ball_side;
+                p.x = clamped_linear_interpolation(teamball.x, -2.f * sx, 4.f * sx, -2.0f * sx,
+                                                   4.5f * sx);
+                p.y = 2.f * sy * ball_side;
             }
             break;
         case Roles::FIELD_COVER:  // TODO: nicer uebergang
-            if (teamball.x < 1.f) {
-                p = {-2.f, .75f * ball_side * -1};
+            if (teamball.x < 1.f * sx) {
+                p = {-2.f * sx, .75f * sy * ball_side * -1};
             } else {
-                p = goal_ball_line.p2() - 3.5f * goal_ball_line.u().normalized();
+                p = goal_ball_line.p2() - 3.5f * sx * goal_ball_line.u().normalized();
             }
             break;
     }

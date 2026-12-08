@@ -1,5 +1,6 @@
 #include "camera.h"
 
+#include <cam_constants.h>
 #include <cstdlib>
 
 #include "named_thread.h"
@@ -79,11 +80,9 @@ void htwk::Camera::publishFrame() {
     }
 
     std::shared_ptr<IMUJointState> imu_joint_states;
-#ifdef STUDIO_SIM_CAMERA
     if (auto hist = imu_joint_history.get_nearest(img->timestamp_us)) {
         imu_joint_states = *hist;
     }
-#endif
     if (!imu_joint_states) {
         imu_joint_states = imu_joint_states_subscriber.latest();
     }
@@ -94,25 +93,18 @@ void htwk::Camera::publishFrame() {
 
     MotorState head_yaw = imu_joint_states->serial[static_cast<size_t>(JointIndex::kHeadYaw)];
     MotorState head_pitch = imu_joint_states->serial[static_cast<size_t>(JointIndex::kHeadPitch)];
+    const float eff_head_yaw = head_yaw.q + head_yaw_offset;
+    const float eff_head_pitch = head_pitch.q + head_pitch_offset;
 #if defined(ROBOT_MODEL_K1)
-#ifdef STUDIO_SIM_CAMERA
-    // 0.465 + 0.02 (foot_height) + 0.31 (torso_length) + 0.108 (cam_neck.z) = 0.903 m
-    // matches K1.xml standing camera height (~0.9034 m at head_pitch=0).
-    static const float k1_leg_height = []() {
-        const char* env = std::getenv("HYWK_K1_LEG_HEIGHT");
-        return (env && *env) ? std::strtof(env, nullptr) : 0.465f;
-    }();
-#else
-    constexpr float k1_leg_height = 0.435f;
-#endif
     img->cam_pose_ptr = std::make_shared<CamPose>(k1_leg_height, imu_joint_states->imu.toOld().gyr,
-                                                  YawPitch(head_yaw.q, head_pitch.q), img->HEIGHT,
-                                                  img->fx, img->fy, img->cx, img->cy);
-    float yaw_diff = head_yaw.q - last_cam_pose.head_angles.yaw;
+                                                  YawPitch(eff_head_yaw, eff_head_pitch),
+                                                  img->HEIGHT, img->fx, img->fy, img->cx, img->cy);
+    float yaw_diff = eff_head_yaw - last_cam_pose.head_angles.yaw;
     last_cam_pose = *img->cam_pose_ptr;
 #elif defined(ROBOT_MODEL_T1)
-    CamPose cam_pose(0.47f, imu_joint_states->imu.toOld().gyr, YawPitch(head_yaw.q, head_pitch.q),
-                     img->HEIGHT, img->fx, img->fy, img->cx, img->cy);
+    CamPose cam_pose(0.47f, imu_joint_states->imu.toOld().gyr,
+                     YawPitch(eff_head_yaw, eff_head_pitch), img->HEIGHT, img->fx, img->fy,
+                     img->cx, img->cy);
     img->cam_pose_ptr = std::make_shared<CamPose>(cam_pose);
 
     float yaw_diff = cam_pose.head_angles.yaw - last_cam_pose.head_angles.yaw;

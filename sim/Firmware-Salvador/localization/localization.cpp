@@ -21,11 +21,6 @@ using namespace std;
 
 namespace {
 
-constexpr float max_dist = 0.2f;
-constexpr float max_dist_long_lines = 0.5f;
-constexpr float long_line_threshold = 2.5f;
-constexpr float min_line_length = 0.2f;
-
 point_2d transformPo(const point_2d& p, const float trans[][2], const float translation[]) {
     return {trans[0][0] * p.x + trans[1][0] * p.y + translation[0],
             trans[0][1] * p.x + trans[1][1] * p.y + translation[1]};
@@ -63,25 +58,6 @@ optional<Line> findChord(const Ellipse& ellipse, const vector<LineGroup>& line_g
     return {};
 }
 
-bool matches(Line& model, const Line& perception) {
-    // TODO: This should be based on distance of the perception and expected error at that
-    // distance.
-    if (perception.norm() >= long_line_threshold)
-        return model.distance(perception.p1()) <= max_dist_long_lines &&
-               model.distance(perception.p2()) <= max_dist_long_lines;
-    return model.distance(perception.p1()) <= max_dist &&
-           model.distance(perception.p2()) <= max_dist;
-}
-
-bool matches_any(vector<Line>& model, const Line& perception) {
-    return any_of(model.begin(), model.end(),
-                  [&](auto& mline) { return matches(mline, perception); });
-}
-
-int count_matches(vector<Line>& model, const std::vector<Line>& perceptions) {
-    return count_if(perceptions, [&model](const Line& l) { return matches_any(model, l); });
-}
-
 void visualize(const Position& p, float head_yaw, const rerun::Color& color,
                std::string entity_path = "soccerfield/robot_own/", float quality = -1.0f) {
     std::stringstream ss;
@@ -101,22 +77,42 @@ void visualize(const vector<Hypothesis>& hypotheses, float head_yaw) {
         std::stringstream ss;
         ss << "qual: " << h.qual << " num_lines: " << h.line_ids.size()
            << " num_point_features: " << h.point_feature_ids.size();
-        htwk::log_robot_position("soccerfield/localization/hypotheses/" + std::to_string(i), h.p,
+    htwk::log_robot_position("soccerfield/localization/hypotheses/" + std::to_string(i), h.p,
                                  head_yaw, color, ss.str());
     }
 }
 
-bool in_own_half(const Hypothesis& hyp1) {
-    static const int own_half_sign = []() {
-        const char* v = std::getenv("HYWK_OWN_HALF");
-        return (v && std::atoi(v) > 0) ? 1 : -1;
-    }();
-    static const Position ownSide(own_half_sign * 1.f, 0.f, own_half_sign < 0 ? 0.f : M_PIf);
-    static const Position oppSide(-own_half_sign * 1.f, 0.f, own_half_sign < 0 ? M_PIf : 0.f);
-    return (hyp1.p - ownSide).weightedNorm(0.25f) < (hyp1.p - oppSide).weightedNorm(0.25f);
+}  // namespace
+
+bool Localization::matchesLine(Line& model, const Line& perception) const {
+    if (perception.norm() >= auto_params_.long_line_threshold) {
+        return model.distance(perception.p1()) <= auto_params_.max_dist_long_lines &&
+               model.distance(perception.p2()) <= auto_params_.max_dist_long_lines;
+    }
+    return model.distance(perception.p1()) <= auto_params_.max_dist &&
+           model.distance(perception.p2()) <= auto_params_.max_dist;
 }
 
-}  // namespace
+bool Localization::matchesAnyLine(vector<Line>& model, const Line& perception) const {
+    return any_of(model.begin(), model.end(),
+                  [this, &perception](auto& mline) { return matchesLine(mline, perception); });
+}
+
+int Localization::countLineMatches(vector<Line>& model, const std::vector<Line>& perceptions) const {
+    return count_if(perceptions, [this, &model](const Line& l) { return matchesAnyLine(model, l); });
+}
+
+bool Localization::inOwnHalf(const Hypothesis& hyp) const {
+    int own_half_sign = SoccerField::ownHalfSign();
+    if (const char* v = std::getenv("HYWK_OWN_HALF"); v && *v) {
+        own_half_sign = (std::atoi(v) > 0) ? 1 : -1;
+    }
+    const Position ownSide(own_half_sign * auto_params_.own_half_ref_x, 0.f,
+                           own_half_sign < 0 ? 0.f : M_PIf);
+    const Position oppSide(-own_half_sign * auto_params_.own_half_ref_x, 0.f,
+                           own_half_sign < 0 ? M_PIf : 0.f);
+    return (hyp.p - ownSide).weightedNorm(0.25f) < (hyp.p - oppSide).weightedNorm(0.25f);
+}
 
 optional<PitchRoll> Localization::angleFromEllipse(const Ellipse& e) {
     double data[24] = {e.a,
@@ -186,8 +182,9 @@ optional<PitchRoll> Localization::angleFromEllipse(const Ellipse& e) {
                         (data[22] - (132376.47901795557)) * -5.798668693837813E-8 +
                         (data[23] - (2.5392552404823894)) * 0.5118898685886135);
     } else {
-        printf("Can't handle circle diameter of %f!\n", SoccerField::circleDiameter());
-        exit(-1);
+        LOG_F(WARNING, "Can't handle circle diameter of %f in angleFromEllipse",
+              SoccerField::circleDiameter());
+        return {};
     }
     // Throw away unrealistic values.
     if (abs(angle.roll) > M_PIf / 4.f || angle.pitch < -M_PIf / 8.f || angle.pitch > M_PIf * .875f)
@@ -265,7 +262,8 @@ vector<Line> Localization::projectLines(const vector<LineGroup>& line_groups, Ca
     for (const auto& line : line_groups) {
         if (auto pline = CamUtils::project(line.middle(), cam_pose)) {
             // Throw out lines that are too short and would likely match anything in the model.
-            if (pline->norm_sqr() < min_line_length * min_line_length)
+            if (pline->norm_sqr() <
+                auto_params_.min_line_length * auto_params_.min_line_length)
                 continue;
             projected.emplace_back(*pline);
         }
@@ -309,13 +307,21 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
     // Debug helper for the simulation (docs/07 P6): what the localizer sees.
     static const bool debug_loc = getenv("HYWK_DEBUG_LOC") != nullptr;
     GCState gc_state = gc_state_sub.latest();
+    std::lock_guard<std::mutex> lock(mutex);
+    const bool is_penalized = (idx < gc_state.my_team.players.size()) &&
+                              gc_state.my_team.players[idx].is_penalized;
     if (gc_state.state == GameState::Initial || gc_state.state == GameState::Finished ||
-        gc_state.state == GameState::Standby || gc_state.my_team.players[idx].is_penalized) {
+        gc_state.state == GameState::Standby || is_penalized) {
         loc_quality = 0;
         initialized = false;
+        init_streak = 0;
+        reloc_streak = 0;
+        lost_frames = 0;
+        lost_start_us_ = 0;
+        zero_feature_streak = 0;
+        had_reset_blackout = false;
     }
 
-    std::lock_guard<std::mutex> lock(mutex);
     Position odo = htwk::deltaOdoRelative(last_image_time, timestamp_us);
     last_image_time = timestamp_us;
 
@@ -343,20 +349,29 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
     good_projection = false;  // cam_pose.cam_id == CamID::LOWER;
     if (!initialized) {
         std::optional<Hypothesis> hyp_for_init;
+        const int cc_min_feats = auto_params_.minimal_field ? 2 : 3;
         for (const Hypothesis& hyp : hypotheses) {
-            if (hyp.point_feature_ids.count(0) > 0 && in_own_half(hyp) && hyp.numFeatures() >= 3) {
+            if (hyp.point_feature_ids.count(0) > 0 && inOwnHalf(hyp) &&
+                hyp.numFeatures() >= cc_min_feats) {
                 hyp_for_init = hyp;
                 break;
             }
         }
         if (!hyp_for_init && hypotheses.size() >= 2) {
             const bool strong_evidence =
-                    hypotheses[0].point_feature_ids.count(0) > 0 ||
-                    (hypotheses[0].point_feature_ids.size() >= 1 &&
-                     hypotheses[0].line_ids.size() >= 3) ||
-                    (hypotheses[0].point_feature_ids.size() >= 2 &&
-                     hypotheses[0].line_ids.size() >= 1) ||
-                    hypotheses[0].line_ids.size() >= 4;
+                    auto_params_.minimal_field
+                            ? (hypotheses[0].point_feature_ids.count(0) > 0 ||
+                               (hypotheses[0].point_feature_ids.size() >= 1 &&
+                                hypotheses[0].line_ids.size() >= 2) ||
+                               (hypotheses[0].point_feature_ids.size() >= 2 &&
+                                hypotheses[0].line_ids.size() >= 1) ||
+                               hypotheses[0].line_ids.size() >= 3)
+                            : (hypotheses[0].point_feature_ids.count(0) > 0 ||
+                               (hypotheses[0].point_feature_ids.size() >= 1 &&
+                                hypotheses[0].line_ids.size() >= 3) ||
+                               (hypotheses[0].point_feature_ids.size() >= 2 &&
+                                hypotheses[0].line_ids.size() >= 1) ||
+                               hypotheses[0].line_ids.size() >= 4);
             const bool margin_ok =
                     hypotheses.size() == 2 ||
                     (hypotheses.size() > 2 &&
@@ -369,7 +384,7 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
                     if (hyp.numFeatures() < top_feats - 1) {
                         break;
                     }
-                    if (in_own_half(hyp)) {
+                    if (inOwnHalf(hyp)) {
                         hyp_for_init = hyp;
                         break;
                     }
@@ -378,21 +393,25 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
         }
         if (hyp_for_init) {
             if (init_streak == 0 ||
-                (hyp_for_init->p - init_candidate).weightedNorm(1.0f) >= 0.6f) {
+                (hyp_for_init->p - init_candidate).weightedNorm(1.0f) >=
+                        auto_params_.init_streak_tol) {
                 init_candidate = hyp_for_init->p;
                 init_streak = 1;
             } else {
                 init_candidate = hyp_for_init->p;
                 init_streak++;
             }
-            // Require >= 3 consistent frames (or >= 2 with center circle) before locking.
-            const int needed = (hyp_for_init->point_feature_ids.count(0) > 0) ? 2 : 3;
+            // Require consistent consecutive frames before locking (extra guard on minimal fields).
+            const int needed = auto_params_.minimal_field
+                                       ? ((hyp_for_init->point_feature_ids.count(0) > 0) ? 3 : 4)
+                                       : ((hyp_for_init->point_feature_ids.count(0) > 0) ? 2 : 3);
             if (init_streak >= needed) {
                 position = hyp_for_init->p;
                 loc_quality = 0.7f;
                 initialized = true;
                 good_projection = true;
                 lost_frames = 0;
+                lost_start_us_ = 0;
                 reloc_streak = 0;
                 init_streak = 0;
                 LOG_F(INFO, "Localization initialized to (%.2f, %.2f, %.2f) feats=%d",
@@ -409,26 +428,21 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
     bool matched = false;
     erase_if(hypotheses, [this](const Hypothesis& h) {
 #ifdef STUDIO_SIM_CAMERA
-        switch (h.trust) {
-            case Hypothesis::Trust::HIGH:
-                return false;
-            case Hypothesis::Trust::MEDIUM:
-                return loc_quality > 0 && (position - h.p).weightedNorm(2) > 5.f;
-            case Hypothesis::Trust::LOW:
-            default:
-                return loc_quality > 0 && (position - h.p).weightedNorm(2) > 3.f;
-        }
+        const float yaw_weight = 2.0f;
 #else
+        const float yaw_weight = 4.0f;
+#endif
         switch (h.trust) {
             case Hypothesis::Trust::HIGH:
                 return false;
             case Hypothesis::Trust::MEDIUM:
-                return loc_quality > 0 && (position - h.p).weightedNorm(4) > 4.f;
+                return loc_quality > 0 &&
+                       (position - h.p).weightedNorm(yaw_weight) > auto_params_.gate_medium;
             case Hypothesis::Trust::LOW:
             default:
-                return loc_quality > 0 && (position - h.p).weightedNorm(4) > 2.f;
+                return loc_quality > 0 &&
+                       (position - h.p).weightedNorm(yaw_weight) > auto_params_.gate_low;
         }
-#endif
     });
     if (!hypotheses.empty()) {
         int max_feats = 0;
@@ -448,30 +462,24 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
                     best_candidates, [&](const Hypothesis* a) {
                         return (a->p - position).weightedNorm(4);
                     });
+            const bool pose_close =
+                    (position - closest->p).weightedNorm(0.25f) < auto_params_.match_radius &&
+                    std::abs(normalizeRotation(position.a - closest->p.a)) < auto_params_.match_yaw;
             if (debug_loc) {
-#ifdef STUDIO_SIM_CAMERA
-                const int log_matched =
-                        (int)((position - closest->p).weightedNorm(0.25f) < 0.75f &&
-                              std::abs(normalizeRotation(position.a - closest->p.a)) < 0.45f);
-#else
-                const int log_matched =
-                        (int)((position - closest->p).weightedNorm(0.25f) < 0.75f);
-#endif
                 LOG_F(INFO,
-                      "loc_upd: max_f=%d cands=%zu closest=(%.2f,%.2f,%.2f) f=%d t=%d md=%.2f matched=%d lost=%d",
+                      "loc_upd: max_f=%d cands=%zu closest=(%.2f,%.2f,%.2f) f=%d t=%d md=%.2f "
+                      "matched=%d lost=%d",
                       max_feats, best_candidates.size(), closest->p.x, closest->p.y, closest->p.a,
                       closest->numFeatures(), (int)closest->trust, closest->match_dist,
-                      log_matched, lost_frames);
+                      (int)pose_close, lost_frames);
             }
-#ifdef STUDIO_SIM_CAMERA
-            const bool close_to_pose =
-                    (position - closest->p).weightedNorm(0.25f) < 0.75f &&
-                    std::abs(normalizeRotation(position.a - closest->p.a)) < 0.45f;
-            const bool strong_pull =
-                    closest->trust == Hypothesis::Trust::HIGH && closest->numFeatures() >= 8;
-            if (close_to_pose || strong_pull) {
-                float dist_fac =
-                        clamped_linear_interpolation(closest->match_dist, 1.f, 0.5f, 2.f, 8.f);
+            const int strong_pull_feats = auto_params_.minimal_field ? 5 : 8;
+            const bool strong_pull = closest->trust == Hypothesis::Trust::HIGH &&
+                                     closest->numFeatures() >= strong_pull_feats;
+            if (pose_close || strong_pull) {
+                float dist_fac = clamped_linear_interpolation(closest->match_dist, 1.f, 0.5f,
+                                                              auto_params_.dist_fac_near,
+                                                              auto_params_.dist_fac_far);
                 float gain_xy = strong_pull ? 0.25f : fp;
                 float gain_yaw = strong_pull ? 0.30f : fp_yaw;
                 position += {clamp(closest->p.x - position.x, -f, f) * gain_xy * dist_fac,
@@ -479,55 +487,40 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
                              clamp(normalizeRotation(closest->p.a - position.a), -f_yaw, f_yaw) *
                                      gain_yaw * dist_fac};
             }
-            constexpr int min_reloc_lost_frames = 25;
+            const bool post_update_close =
+                    (position - closest->p).weightedNorm(0.25f) < auto_params_.match_radius &&
+                    std::abs(normalizeRotation(position.a - closest->p.a)) < auto_params_.match_yaw;
+            const bool lost_long_enough =
+                    (lost_frames >= 5) && (lost_start_us_ > 0) &&
+                    (timestamp_us - lost_start_us_ >= auto_params_.reloc_lost_us);
             constexpr int min_reloc_streak = 3;
-            if ((position - closest->p).weightedNorm(0.25f) < 0.75f &&
-                std::abs(normalizeRotation(position.a - closest->p.a)) < 0.45f) {
+            const int reloc_min_feats = auto_params_.minimal_field ? 4 : 6;
+            if (post_update_close) {
                 matched = true;
                 had_reset_blackout = false;
-            } else if (lost_frames >= min_reloc_lost_frames &&
-                       closest->trust == Hypothesis::Trust::HIGH && closest->numFeatures() >= 8) {
-#else
-            // Far away matches influence the position update less than close matches.
-            float dist_fac = clamped_linear_interpolation(closest->match_dist, 1.f, 0.5f, 2.f, 8.f);
-            float gain_xy = (closest->trust == Hypothesis::Trust::HIGH && closest->numFeatures() >= 8)
-                                    ? 0.25f
-                                    : fp;
-            float gain_yaw = (closest->trust == Hypothesis::Trust::HIGH && closest->numFeatures() >= 8)
-                                     ? 0.30f
-                                     : fp_yaw;
-            position += {clamp(closest->p.x - position.x, -f, f) * gain_xy * dist_fac,
-                         clamp(closest->p.y - position.y, -f, f) * gain_xy * dist_fac,
-                         clamp(normalizeRotation(closest->p.a - position.a), -f_yaw, f_yaw) *
-                                 gain_yaw * dist_fac};
-            constexpr int min_reloc_lost_frames = 5;
-            constexpr int min_reloc_streak = 3;
-            if ((position - closest->p).weightedNorm(0.25f) < 0.75f) {
-                matched = true;
-                had_reset_blackout = false;
-            } else if (lost_frames >= min_reloc_lost_frames &&
-                       closest->trust == Hypothesis::Trust::HIGH && closest->numFeatures() >= 5) {
-#endif
+            } else if (lost_long_enough && closest->trust == Hypothesis::Trust::HIGH &&
+                       closest->numFeatures() >= reloc_min_feats) {
                 const Hypothesis* reloc_target = closest;
                 bool ambiguous_mirror = false;
                 for (const Hypothesis* cand : best_candidates) {
                     if (cand != closest &&
-                        (cand->p.point() - closest->p.point()).norm() > 2.5f) {
+                        (cand->p.point() - closest->p.point()).norm() > auto_params_.mirror_sep) {
                         ambiguous_mirror = true;
                         break;
                     }
                 }
                 if (ambiguous_mirror) {
                     const bool near_current_half =
-                            (closest->p.point() - position.point()).norm() <= 3.5f &&
-                            (closest->p.x * position.x >= -1.0f);
+                            (closest->p.point() - position.point()).norm() <=
+                                    auto_params_.near_half_dist &&
+                            (closest->p.x * position.x >= auto_params_.cross_slack);
                     // Allow local same-half lock recovery; only block blind cross-half jumps
-                    // unless a Studio blackout/reset occurred (where own half is preferred).
+                    // unless a blackout/reset occurred (where own half is preferred).
                     if (!near_current_half) {
                         if (had_reset_blackout) {
                             const Hypothesis* own_half_cand = nullptr;
                             for (const Hypothesis* cand : best_candidates) {
-                                if (in_own_half(*cand)) {
+                                if (inOwnHalf(*cand)) {
                                     own_half_cand = cand;
                                     break;
                                 }
@@ -541,7 +534,8 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
                 if (!reloc_target) {
                     reloc_streak = 0;
                 } else if (reloc_streak == 0 ||
-                           (reloc_target->p - reloc_candidate).weightedNorm(1.0f) >= 0.5f) {
+                           (reloc_target->p - reloc_candidate).weightedNorm(1.0f) >=
+                                   auto_params_.init_streak_tol) {
                     reloc_candidate = reloc_target->p;
                     reloc_streak = 1;
                 } else {
@@ -551,6 +545,7 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
                         loc_quality = 0.7f;
                         matched = true;
                         lost_frames = 0;
+                        lost_start_us_ = 0;
                         reloc_streak = 0;
                         had_reset_blackout = false;
                         LOG_F(INFO, "Localization relocalized after lock loss to (%.2f, %.2f, %.2f)",
@@ -567,10 +562,14 @@ void Localization::proceed(CamPose& cam_pose, int64_t timestamp_us) {
         loc_quality = limit01(loc_quality + 1.f / 3.5f);
         good_projection = true;
         lost_frames = 0;
+        lost_start_us_ = 0;
         reloc_streak = 0;
     } else {
         loc_quality *= limit01(0.999f - odo.weightedNorm(0.125f) / 128.f);
         lost_frames++;
+        if (lost_start_us_ == 0) {
+            lost_start_us_ = timestamp_us;
+        }
     }
 
     loc_position_channel.publish(LocPosition{.position = position, .quality = loc_quality});
@@ -590,7 +589,7 @@ std::vector<Hypothesis> Localization::merge(const std::vector<Hypothesis>& hyps)
         std::vector<Hypothesis> remaining;
         std::vector<Hypothesis> to_merge{hyps_sorted[i]};
         for (size_t j = i; j < hyps_sorted.size(); j++) {
-            if ((hyps_sorted[i].p - hyps_sorted[j].p).weightedNorm(1) < 0.6f) {
+            if ((hyps_sorted[i].p - hyps_sorted[j].p).weightedNorm(1) < auto_params_.merge_radius) {
                 to_merge.push_back(hyps_sorted[j]);
             } else {
                 remaining.push_back(hyps_sorted[j]);
@@ -721,14 +720,23 @@ pair<vector<Hypothesis>, float /*matched_lines*/> Localization::hypothesesLines(
             group2.push_back(line);
     }
 
-    const int max_line_count = 8;
-    if (group1.size() > max_line_count || group2.size() > max_line_count) {
+    if (group1.size() > auto_params_.hard_too_many_lines ||
+        group2.size() > auto_params_.hard_too_many_lines) {
         too_many_lines = true;
         return {};
     }
 
+    // Keep the longest lines per group instead of discarding the entire frame on
+    // compact fields where multiple parallel field lines fit in one view.
+    if (group1.size() > auto_params_.max_lines_per_group) {
+        group1.erase(group1.begin() + auto_params_.max_lines_per_group, group1.end());
+    }
+    if (group2.size() > auto_params_.max_lines_per_group) {
+        group2.erase(group2.begin() + auto_params_.max_lines_per_group, group2.end());
+    }
+
     // We can't get a position from parallel lines only. (yet)
-    if (group2.empty())
+    if (group1.empty() || group2.empty())
         return {};
     float max_matches = 0;
     vector<Hypothesis> hypotheses;
@@ -742,17 +750,17 @@ pair<vector<Hypothesis>, float /*matched_lines*/> Localization::hypothesesLines(
                         for (float quarter : {0.f, 90_deg, 180_deg, 270_deg}) {
                             float angle = normalizeRotation(angle_offset + quarter);
                             point_2d pos = (-*intersection).rotated(angle) + model_intersection;
-                            if (abs(pos.x) > SoccerField::length() / 2.f + 1.f ||
-                                abs(pos.y) > SoccerField::width() / 2.f + 1.f)
+                            if (abs(pos.x) > SoccerField::length() / 2.f + auto_params_.field_margin_x ||
+                                abs(pos.y) > SoccerField::width() / 2.f + auto_params_.field_margin_y)
                                 continue;
                             Line global1 =
                                     (line1 - *intersection).rotated(angle) + model_intersection;
                             Line global2 =
                                     (line2 - *intersection).rotated(angle) + model_intersection;
-                            if ((matches(field_lines[line_ids.first], global1) &&
-                                 matches(field_lines[line_ids.second], global2)) ||
-                                (matches(field_lines[line_ids.first], global2) &&
-                                 matches(field_lines[line_ids.second], global1))) {
+                            if ((matchesLine(field_lines[line_ids.first], global1) &&
+                                 matchesLine(field_lines[line_ids.second], global2)) ||
+                                (matchesLine(field_lines[line_ids.first], global2) &&
+                                 matchesLine(field_lines[line_ids.second], global1))) {
                                 vector<Line> global;
                                 global.reserve(group1.size() + group2.size());
                                 transform(group1, std::back_inserter(global), [&](Line& l) {
@@ -762,12 +770,12 @@ pair<vector<Hypothesis>, float /*matched_lines*/> Localization::hypothesesLines(
                                     return (l - *intersection).rotated(angle) + model_intersection;
                                 });
                                 float lines_matching =
-                                        count_matches(field_lines, global) +
-                                        (matches_any(field_lines, global[0]) ? 0.25f : 0);
+                                        countLineMatches(field_lines, global) +
+                                        (matchesAnyLine(field_lines, global[0]) ? 0.25f : 0);
                                 std::set<size_t> matching_ids;
                                 for (size_t i = 0; i < field_lines.size(); i++) {
                                     for (const Line& percept_line : global) {
-                                        if (matches(field_lines[i], percept_line)) {
+                                        if (matchesLine(field_lines[i], percept_line)) {
                                             matching_ids.insert(i);
                                         }
                                     }
@@ -783,8 +791,9 @@ pair<vector<Hypothesis>, float /*matched_lines*/> Localization::hypothesesLines(
                                     max_matches = lines_matching;
                                     hypotheses = {hyp, hyp.mirrored()};
                                 } else if (lines_matching == max_matches) {
-                                    if (!any_of(hypotheses, [&hyp](const Hypothesis& old_hyp) {
-                                            return (hyp.p - old_hyp.p).weightedNorm(1) < .6f;
+                                    if (!any_of(hypotheses, [this, &hyp](const Hypothesis& old_hyp) {
+                                            return (hyp.p - old_hyp.p).weightedNorm(1) <
+                                                   auto_params_.merge_radius;
                                         })) {
                                         hypotheses.push_back(hyp);
                                         hypotheses.push_back(hyp.mirrored());
@@ -857,9 +866,9 @@ vector<Hypothesis> Localization::hypothesesPointFeatures(
     if (too_many_lines)
         return {};
 
-    const auto& in_field = [](const point_2d& p) {
-        return std::abs(p.x) < SoccerField::length() / 2 * 1.2f &&
-               std::abs(p.y) < SoccerField::width() / 2 * 1.2f;
+    const auto& in_field = [this](const point_2d& p) {
+        return std::abs(p.x) < SoccerField::length() / 2.f + auto_params_.field_margin_x &&
+               std::abs(p.y) < SoccerField::width() / 2.f + auto_params_.field_margin_y;
     };
 
     vector<Hypothesis> hypotheses;
@@ -944,7 +953,8 @@ vector<Hypothesis> Localization::hypothesesPointFeatures(
                     float rel_len = rel_vec.norm();
 
                     if (std::abs(model_len - rel_len) >
-                        0.6f + 0.1f * (rel1.norm() + rel2.norm()) / 2.f)
+                        auto_params_.p2p_tol_base +
+                                auto_params_.p2p_tol_slope * (rel1.norm() + rel2.norm()) / 2.f)
                         continue;  // Length mismatch with tolerance
 
                     // Compute angle a such that rel_vec.rotated(a) == model_vec
@@ -995,8 +1005,6 @@ vector<Hypothesis> Localization::hypothesesPointFeatures(
                     vis_hypotheses[type1].push_back(hyp_flipped);
                     hypotheses.push_back(hyp_flipped.mirrored());
                     vis_hypotheses[type1].push_back(hyp_flipped.mirrored());
-                    std::cout << "Point hyp from " << (int)type1 << "+" << (int)type2 << " at ("
-                              << hyp.p.x << "," << hyp.p.y << "," << hyp.p.a << ")" << std::endl;
                 }
             }
         }

@@ -22,7 +22,7 @@ public:
 
 private:
     static constexpr point_2d middle_point = point_2d(0.f, 0.f);
-    static constexpr point_2d opp_goal = point_2d(4.5f, 0.f);
+    const point_2d opp_goal = SoccerField::oppGoal();
     const PlayerIdx player_idx;
     TeamBall teamball;
     std::map<PlayerIdx, Robot> alive_robots;

@@ -13,8 +13,13 @@ namespace htwk {
 
 class Sensor {
 public:
-    Sensor();
+    Sensor(bool use_sdk_odom = true, float odom_scale_x = 1.0f, float odom_scale_y = 1.0f,
+           float sdk_jump_gate_m = 0.20f);
     ~Sensor();
+
+    bool usingSdkOdom() const {
+        return use_sdk_odom_;
+    }
 
 private:
     void odoHandler_from_imu(const IMUJointState& imu_joint_state);
@@ -25,7 +30,10 @@ private:
     bool has_latest_imu_yaw_ = false;
     bool has_last_sdk_odom_ = false;
     Odometer last_sdk_odom_{};
-    bool use_sdk_odom_ = false;
+    bool use_sdk_odom_ = true;
+    float odom_scale_x_ = 1.0f;
+    float odom_scale_y_ = 1.0f;
+    float sdk_jump_gate_m_ = 0.20f;
 
     void odoHandler(const void *msg);
     void lowHandler(const void *msg);

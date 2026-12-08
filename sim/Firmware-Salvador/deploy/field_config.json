@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "preset": "adult_size",
+  "own_half": -1,
+  "auto_scale_missing": true,
+  "dimensions": {
+    "field_length": 14.0,
+    "field_width": 9.0,
+    "field_border": 1.0,
+    "line_width": 0.05,
+    "circle_diameter": 3.0,
+    "goal_post_distance": 2.6,
+    "goal_depth": 0.6,
+    "has_penalty_area": true,
+    "penalty_area_width": 3.0,
+    "penalty_area_height": 6.0,
+    "has_penalty_spot": true,
+    "penalty_spot_to_goal": 2.1,
+    "has_goal_box": true,
+    "goal_box_width": 1.0,
+    "goal_box_height": 4.0,
+    "has_corner_circles": false,
+    "corner_circle_radius": 0.0
+  },
+  "camera_calibration": {
+    "override_enabled": false,
+    "k1_leg_height": 0.435,
+    "upper_cam_pitch": 0.244,
+    "cam_neck": [0.05, -0.035, 0.09],
+    "head_yaw_offset": 0.0,
+    "head_pitch_offset": 0.0
+  },
+  "odometer_calibration": {
+    "use_sdk_odom": true,
+    "odom_scale_x": 1.0,
+    "odom_scale_y": 1.0,
+    "sdk_jump_gate_m": 0.20
+  }
+}

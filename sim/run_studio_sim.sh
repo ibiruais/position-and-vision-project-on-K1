@@ -37,6 +37,7 @@ MODEL="${HYWK_MODEL_SRC:-$REPO_ROOT/vision-train/exports/s1_720v3_best.onnx}"
 MODEL_BASENAME="$(basename "$MODEL")"
 TFLITE_DIR="$REPO_ROOT/sim/Firmware-Salvador/deploy/tflite"
 TACTICS_DIR="$REPO_ROOT/sim/Firmware-Salvador/deploy/tactics"
+FIELD_CONFIG_SRC="${HYWK_FIELD_CONFIG_SRC:-$REPO_ROOT/sim/Firmware-Salvador/deploy/field_config.json}"
 BRIDGE="$REPO_ROOT/sim/sim_bridge/hywk_cam_shm_bridge.py"
 BUILD_IMAGE="${HYWK_BUILD_IMAGE:-hywk-sim-build:latest}"
 
@@ -174,12 +175,15 @@ start_renderer() {
 }
 
 prepare_workspace() {
-  mkdir -p "$WS_HOST"/{bin,lib,models,tflite,tactics,logs}
+  mkdir -p "$WS_HOST"/{bin,lib,models,tflite,tactics,deploy,logs}
   cp -f "$FIRMWARE" "$WS_HOST/bin/fw_salvador"
   cp -f "$BUILD_DIR"/install/lib/*.so "$WS_HOST/lib/" 2>/dev/null || true
   cp -f "$MODEL" "$WS_HOST/models/$MODEL_BASENAME"
   cp -f "$TFLITE_DIR"/*.tflite "$WS_HOST/tflite/" 2>/dev/null || true
   cp -f "$TACTICS_DIR"/*.conf "$WS_HOST/tactics/" 2>/dev/null || true
+  if [ -f "$FIELD_CONFIG_SRC" ]; then
+    cp -f "$FIELD_CONFIG_SRC" "$WS_HOST/deploy/field_config.json"
+  fi
   cp -f "$BRIDGE" "$WS_HOST/hywk_cam_shm_bridge.py"
   cp -f "$REPO_ROOT/sim/tools/record_truth.py" "$WS_HOST/record_truth.py"
   cp -f "$REPO_ROOT/sim/studio_pose_bridge.py" "$(dirname "$WS_HOST")/hywk_studio_pose_bridge.py"
@@ -225,6 +229,7 @@ start_firmware() {
     ${HYWK_DEBUG_PLANE:+export HYWK_DEBUG_PLANE=$HYWK_DEBUG_PLANE}
     ${HYWK_FORCE_KINEMATIC_PLANE:+export HYWK_FORCE_KINEMATIC_PLANE=$HYWK_FORCE_KINEMATIC_PLANE}
     ${HYWK_OWN_HALF:+export HYWK_OWN_HALF=$HYWK_OWN_HALF}
+    ${HYWK_FIELD_CONFIG:+export HYWK_FIELD_CONFIG=$HYWK_FIELD_CONFIG}
     ${HYWK_USE_SDK_ODOM:+export HYWK_USE_SDK_ODOM=$HYWK_USE_SDK_ODOM}
     ${HYWK_NO_MOTION:+export HYWK_NO_MOTION=$HYWK_NO_MOTION}
     ./bin/fw_salvador --team 44 --player 1 --strategy robocup > logs/fw.log 2>&1

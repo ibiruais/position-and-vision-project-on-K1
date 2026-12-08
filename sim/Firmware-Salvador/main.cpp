@@ -11,6 +11,7 @@
 #include <iostream>
 #include <thread>
 
+#include <cam_constants.h>
 #include "agent_runner.h"
 #include "always_play_gc.h"
 #include "async.h"
@@ -26,6 +27,7 @@
 #include "parameter_tuner/parameter_tuner.h"
 #include "sensor/sensor.h"
 #include "shootorder.h"
+#include "soccerfield/field_config_loader.h"
 #include "soccerfield/soccerfield.h"
 #include "soccerfield/soccerfielddefinitions.h"
 #include "tc_network.h"
@@ -69,9 +71,6 @@ void visionLoop(TeamIdx team_id, PlayerIdx player_id, const std::string& strateg
     LOG_F(INFO, "Starting vision loop");
     htwk::HTWKVision vision_htwk;
     ThreadPool thread_pool("MainVision");
-#ifndef STUDIO_SIM_CAMERA
-    htwk::OdometerProcessor odometer_processor;
-#endif
     Localization localization(player_id);
     BallTracker ball_tracker;
     htwk::NearObstacleTracker near_obstacle_tracker;
@@ -133,16 +132,6 @@ void visionLoop(TeamIdx team_id, PlayerIdx player_id, const std::string& strateg
                     near_obstacle_tracker_time_acc += time_us() - start_time;
                 },
                 {vision});
-
-#ifndef STUDIO_SIM_CAMERA
-        auto odometer = scheduler.addTask(
-                [&]() {
-                    int64_t start_time = time_us();
-                    odometer_processor.proceed();
-                    odometer_processor_time_acc += time_us() - start_time;
-                },
-                {});
-#endif
 
         auto localization_task = scheduler.addTask(
                 [&]() {
@@ -263,7 +252,7 @@ void visionLoop(TeamIdx team_id, PlayerIdx player_id, const std::string& strateg
     LOG_F(INFO, "Vision loop ended");
 }
 
-void motionLoop(PlayerIdx player_id) {
+void motionLoop(PlayerIdx player_id, bool use_sdk_odom) {
     LOG_F(INFO, "Starting motion loop");
     const bool no_motion = []() {
         const char* v = std::getenv("HYWK_NO_MOTION");
@@ -275,24 +264,16 @@ void motionLoop(PlayerIdx player_id) {
     } else {
         LOG_F(INFO, "Motion loop running in passive mode (HYWK_NO_MOTION=1)");
     }
-#ifdef STUDIO_SIM_CAMERA
     htwk::OdometerProcessor odometer_processor;
-    const bool use_sdk_odom = []() {
-        const char* v = std::getenv("HYWK_USE_SDK_ODOM");
-        return !v || std::atoi(v) != 0;
-    }();
-#endif
     int64_t time = time_us();
     int64_t missed_loops = 0;
     while (running) {
         if (motion_connector) {
             motion_connector->proceed();
         }
-#ifdef STUDIO_SIM_CAMERA
         if (!use_sdk_odom) {
             odometer_processor.proceed();
         }
-#endif
         do {
 #ifdef ROBOT_MODEL_K1
             time += 5_ms;
@@ -324,6 +305,8 @@ int main(int argc, char** argv) {
     bool real_gc = false;
     std::string strategy_name = "robocup";
     std::string rerun_ip;
+    std::string field_config_path;
+    int cli_own_half = -1;
 
     // read jersey number from file if possible
     int jerseyNumber = 2;  // default
@@ -366,7 +349,13 @@ int main(int argc, char** argv) {
                                         "name of the strategy to use")(
             "rerun_ip",
             boost::program_options::value<std::string>(&rerun_ip)->default_value(rerun_ip),
-            "IP address for rerun stream (empty for local)");
+            "IP address for rerun stream (empty for local)")(
+            "field_config,f",
+            boost::program_options::value<std::string>(&field_config_path)
+                    ->default_value(field_config_path),
+            "path to field_config.json")(
+            "own_half", boost::program_options::value<int>(&cli_own_half),
+            "own half sign (-1 for -x, +1 for +x)");
 
     boost::program_options::variables_map vm;
     try {
@@ -394,15 +383,31 @@ int main(int argc, char** argv) {
     LOG_F(INFO, "Strategy: %s", strategy_name.c_str());
     LOG_F(INFO, "Rerun IP: %s", rerun_ip.c_str());
 
-    // change this in salvador
-#ifdef SIMULATION_MODE
-    // Booster Studio's football_pitch_K1 is the 14x9 m adult-size field, which
-    // matches getSoccerFieldAdultSize() (docs/07 section 2).
-    SoccerFieldInstance soccerfield = SoccerFieldInstance(getSoccerFieldAdultSize(), 0);
-#else
-    SoccerFieldInstance soccerfield = SoccerFieldInstance(getSoccerFieldAbuDhabi(), 0);
-#endif
+    std::optional<int> own_half_opt;
+    if (vm.count("own_half")) {
+        own_half_opt = cli_own_half;
+    }
+    FieldRuntimeConfig field_cfg = loadFieldConfig(field_config_path, own_half_opt, "adult_size");
+    SoccerFieldInstance soccerfield = SoccerFieldInstance(field_cfg.field_params, 0);
     SoccerField::set_instance(soccerfield);
+    SoccerField::setOwnHalfSign(field_cfg.own_half);
+
+    if (field_cfg.cam_cal.override_enabled) {
+        if (field_cfg.cam_cal.k1_leg_height) {
+            k1_leg_height = *field_cfg.cam_cal.k1_leg_height;
+        }
+        if (field_cfg.cam_cal.upper_cam_pitch) {
+            upper_cam_pitch = *field_cfg.cam_cal.upper_cam_pitch;
+        }
+        if (field_cfg.cam_cal.cam_neck) {
+            cam_neck = *field_cfg.cam_cal.cam_neck;
+        }
+        head_yaw_offset = field_cfg.cam_cal.head_yaw_offset;
+        head_pitch_offset = field_cfg.cam_cal.head_pitch_offset;
+    }
+    LOG_F(INFO, "Cam calibration: leg_height=%.3f upper_cam_pitch=%.4f cam_neck=(%.4f,%.4f,%.4f)",
+          k1_leg_height, upper_cam_pitch, cam_neck.x, cam_neck.y, cam_neck.z);
+
     htwk::log_soccer_field();
 
 #ifdef ROBOT_MODEL_K1
@@ -423,10 +428,14 @@ int main(int argc, char** argv) {
     } else {
         gc_interface = std::make_unique<AlwaysPlayGC>(team_id, player_id);
     }
+    htwk::Sensor sensor(field_cfg.odom_cal.use_sdk_odom, field_cfg.odom_cal.odom_scale_x,
+                        field_cfg.odom_cal.odom_scale_y, field_cfg.odom_cal.sdk_jump_gate_m);
     std::unique_ptr<htwk::Camera> camera = htwk::choose_camera();
+    if (!camera) {
+        LOG_F(ERROR, "Failed to create camera");
+        return 1;
+    }
     camera->start();
-
-    htwk::Sensor sensor;
 #else
     // Simulation: AlwaysPlayGC reports Play, the Studio simulation camera reads
     // frames from the shared-memory bridge, Sensor subscribes to the SDK topics
@@ -435,7 +444,8 @@ int main(int argc, char** argv) {
             std::make_unique<AlwaysPlayGC>(team_id, player_id);
     // Sensor first: Camera::publishFrame needs IMU/head joint states to build
     // the CamPose, otherwise every frame is dropped with a warning.
-    htwk::Sensor sensor;
+    htwk::Sensor sensor(field_cfg.odom_cal.use_sdk_odom, field_cfg.odom_cal.odom_scale_x,
+                        field_cfg.odom_cal.odom_scale_y, field_cfg.odom_cal.sdk_jump_gate_m);
 
     std::unique_ptr<htwk::Camera> camera = htwk::choose_camera();
     if (!camera) {
@@ -452,7 +462,7 @@ int main(int argc, char** argv) {
 
     std::thread vision_thread =
             named_thread("vision", visionLoop, team_id, player_id, strategy_name);
-    std::thread motion_thread = named_thread("motion", motionLoop, player_id);
+    std::thread motion_thread = named_thread("motion", motionLoop, player_id, sensor.usingSdkOdom());
 
     // Wait for Ctrl+C
     while (running) {

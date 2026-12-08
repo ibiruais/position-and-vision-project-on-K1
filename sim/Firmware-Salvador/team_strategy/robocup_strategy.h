@@ -110,5 +110,5 @@ private:
     point_2d position_filter{0, 0};
     bool sent_striker = false;
     bool short_kick = false;
-    point_2d shoot_target{4.5f, 0.f};
+    point_2d shoot_target{SoccerField::oppGoal()};
 };

@@ -23,8 +23,10 @@ public:
         float goalBoxHeight;
         float lineWidth;
         float cornerCircleRadius = 0.f;   // default: none
-        bool hasGoalBox;
+        bool hasGoalBox = true;
         bool hasCornerCircles = false;     // default: off
+        bool hasPenaltyArea = true;        // default: on
+        bool hasPenaltySpot = true;        // default: on
     };
 
     SoccerFieldInstance(Parameter params, bool side);
@@ -91,6 +93,14 @@ public:
 
     bool hasGoalBox() const {
         return params.hasGoalBox;
+    }
+
+    bool hasPenaltyArea() const {
+        return params.hasPenaltyArea;
+    }
+
+    bool hasPenaltySpot() const {
+        return params.hasPenaltySpot;
     }
 
     float goalPostDistance() const {

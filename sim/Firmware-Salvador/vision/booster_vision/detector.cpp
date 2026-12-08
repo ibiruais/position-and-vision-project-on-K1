@@ -1,7 +1,8 @@
 #include "detector.h"
 
-#include <stdexcept>
+#include <cstdlib>
 #include <filesystem>
+#include <stdexcept>
 
 #if defined(DETECTOR_BACKEND_ORT)
 #include "ort/impl.h"
@@ -22,7 +23,13 @@ std::shared_ptr<YoloV8Detector> YoloV8Detector::CreateYoloV8Detector() {
     VisionConfig config;
     try {
         std::string model_path = config.detection_model.model_path;
+        if (const char* env_model = std::getenv("HYWK_DET_MODEL"); env_model && *env_model) {
+            model_path = env_model;
+        }
         float conf_thresh = config.detection_model.confidence_threshold;
+        if (const char* env_conf = std::getenv("HYWK_DET_CONF"); env_conf && *env_conf) {
+            conf_thresh = std::strtof(env_conf, nullptr);
+        }
 
 #if defined(DETECTOR_BACKEND_ORT)
         return std::shared_ptr<YoloV8Detector>(new YoloV8DetectorORT(model_path, conf_thresh));

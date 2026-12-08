@@ -105,7 +105,8 @@ std::shared_ptr<Image> Zed2::get_image() {
 
     int64_t start_time = time_us();
     sl::ERROR_CODE returned_state = zed->grab();
-    int64_t grab_time = time_us() - start_time;
+    int64_t grab_wall_us = time_us();
+    int64_t grab_time = grab_wall_us - start_time;
     grab_time_acc += grab_time;
 
     if (returned_state != sl::ERROR_CODE::SUCCESS) {
@@ -121,7 +122,7 @@ std::shared_ptr<Image> Zed2::get_image() {
 
     start_time = time_us();
     std::shared_ptr<Image> image = std::make_shared<Image>();
-    image->timestamp_us = time_us();
+    image->timestamp_us = grab_wall_us;
 
     //set constants
     image->frame_id = frame_id;

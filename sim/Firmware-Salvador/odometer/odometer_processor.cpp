@@ -55,15 +55,11 @@ void OdometerProcessor::proceed() {
         last_yaw_init = true;
     }
 
-#ifdef STUDIO_SIM_CAMERA
     // Single-writer path: compute yaw_diff here so we never collide on the same
     // microsecond key in odometer_history with Sensor::odoHandler_from_imu.
     float yaw_diff = calculateYawDiff(imu_joint_states->imu.rpy[2]);
     last_yaw = imu_joint_states->imu.rpy[2];
     processMotionCommand(motion_command, yaw_diff, actual_dt);
-#else
-    processMotionCommand(motion_command, 0, actual_dt);
-#endif
 }
 
 float OdometerProcessor::calculateYawDiff(float current_yaw) {
@@ -81,21 +77,12 @@ float OdometerProcessor::calculateYawDiff(float current_yaw) {
 }
 
 void OdometerProcessor::processMotionCommand(MotionCommand mc, float yaw_diff, float actual_dt) {
-#ifdef STUDIO_SIM_CAMERA
     static const float vx_scale = env_or_default("HYWK_ODO_VX_SCALE", 1.5f);
     static const float vy_scale = env_or_default("HYWK_ODO_VY_SCALE", 1.0f);
     static const float max_ax = env_or_default("HYWK_ODO_AX", ax);
     static const float max_ay = env_or_default("HYWK_ODO_AY", ay);
     static const float max_decel_x = env_or_default("HYWK_ODO_DECEL_X", decel_x);
     static const float max_decel_y = env_or_default("HYWK_ODO_DECEL_Y", decel_y);
-#else
-    constexpr float vx_scale = 1.0f;
-    constexpr float vy_scale = 1.0f;
-    constexpr float max_ax = ax;
-    constexpr float max_ay = ay;
-    constexpr float max_decel_x = decel_x;
-    constexpr float max_decel_y = decel_y;
-#endif
 
     if (mc.type == MotionCommand::Type::WALK) {
         auto wr = mc.walk_request;

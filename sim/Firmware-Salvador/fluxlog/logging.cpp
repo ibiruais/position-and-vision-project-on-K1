@@ -95,8 +95,13 @@ rerun::RecordingStream& init_online_stream() {
 
     std::string server_ip = rerun_ip_address.empty() ? "127.0.0.1" : rerun_ip_address;
     std::string server_url = "rerun+http://" + server_ip + "/proxy";
-    printf("%s", server_url.c_str());
-    rerun_online_stream_.connect_grpc(server_url).exit_on_failure();
+    printf("%s\n", server_url.c_str());
+    rerun::Error grpc_err = rerun_online_stream_.connect_grpc(server_url);
+    if (!grpc_err.is_ok()) {
+        std::cerr << "Rerun gRPC connect failed (" << server_url << "): " << grpc_err.description
+                  << "; falling back to file stream " << path << std::endl;
+        rerun_online_stream_.save(path).exit_on_failure();
+    }
     return rerun_online_stream_;
 }
 

@@ -1,6 +1,8 @@
 #include "sensor.h"
 
 #include <atomic>
+#include <cmath>
+#include <cstdlib>
 
 #include <booster/idl/b1/LowCmd.h>
 #include <booster/idl/b1/LowState.h>
@@ -52,7 +54,6 @@ void Sensor::odoHandler(const void* msg) {
     odometer_state.theta = odom_msg->theta();
     odometer_state.timestamp_system_us = time;
 
-#ifdef STUDIO_SIM_CAMERA
     std::lock_guard<std::mutex> lock(odo_mtx_);
     if (!has_last_sdk_odom_) {
         last_sdk_odom_ = odometer_state;
@@ -68,9 +69,12 @@ void Sensor::odoHandler(const void* msg) {
     last_sdk_odom_ = odometer_state;
 
     // Reject single-step jumps (e.g. booster-motion ChangeMode frame resets).
-    if (std::hypot(rel.x, rel.y) > 0.2f) {
+    if (std::hypot(rel.x, rel.y) > sdk_jump_gate_m_) {
         return;
     }
+
+    rel.x *= odom_scale_x_;
+    rel.y *= odom_scale_y_;
 
     float yaw_diff = rel.a;
     if (has_latest_imu_yaw_) {
@@ -81,9 +85,6 @@ void Sensor::odoHandler(const void* msg) {
         has_last_odo_yaw_ = true;
     }
     odometer_history.put(time, Odometer{rel.x, rel.y, yaw_diff});
-#else
-    odometer_history.put(time, Odometer{odometer_state.x, odometer_state.y, odometer_state.theta});
-#endif
     // clear all that is older then 2 seconds
     if (odometer_history.size() > 2000) {
         odometer_history.clear_last_n(100);
@@ -143,16 +144,12 @@ void Sensor::lowHandler(const void* msg) {
     }
     imu_joint_states_channel.publish(imu_joint_ptr);
 
-#ifdef STUDIO_SIM_CAMERA
     if (use_sdk_odom_) {
         std::lock_guard<std::mutex> lock(odo_mtx_);
         latest_imu_yaw_ = imu_joint_state.imu.rpy[2];
         has_latest_imu_yaw_ = true;
     }
     // Otherwise OdometerProcessor in motionLoop is the single writer to odometer_history.
-#else
-    odoHandler_from_imu(imu_joint_state);
-#endif
     update_fall_down_state(imu_joint_state);
 };
 
@@ -220,34 +217,32 @@ void Sensor::update_fall_down_state_booster(const void* msg) {
     }
 }
 
-Sensor::Sensor() {
+Sensor::Sensor(bool use_sdk_odom, float odom_scale_x, float odom_scale_y, float sdk_jump_gate_m)
+    : use_sdk_odom_(use_sdk_odom),
+      odom_scale_x_(odom_scale_x),
+      odom_scale_y_(odom_scale_y),
+      sdk_jump_gate_m_(sdk_jump_gate_m) {
     channel_subscriber_low =
             std::make_unique<booster::robot::ChannelSubscriber<booster_interface::msg::LowState>>(
                     booster::robot::b1::kTopicLowState, std::bind_front(&Sensor::lowHandler, this));
     channel_subscriber_low->InitChannel();
-#ifdef STUDIO_SIM_CAMERA
-    const char* sdk_odo_env = std::getenv("HYWK_USE_SDK_ODOM");
-    // Default ON in Booster Studio simulation: booster-motion's RL odometer
-    // matches MuJoCo body velocity within ~2%, whereas open-loop WalkRequest
-    // integration drifts >2x during acceleration/turning.
-    if (!sdk_odo_env || std::atoi(sdk_odo_env) != 0) {
-        use_sdk_odom_ = true;
+    if (const char* sdk_odo_env = std::getenv("HYWK_USE_SDK_ODOM");
+        sdk_odo_env && *sdk_odo_env) {
+        use_sdk_odom_ = (std::atoi(sdk_odo_env) != 0);
+    }
+    if (use_sdk_odom_) {
         channel_subscriber_odo =
                 std::make_unique<booster::robot::ChannelSubscriber<booster_interface::msg::Odometer>>(
                         booster::robot::b1::kTopicOdometerState,
                         std::bind_front(&Sensor::odoHandler, this));
         channel_subscriber_odo->InitChannel();
-        LOG_F(INFO, "Sensor: using differential SDK odometer (rt/odometer_state)");
+        LOG_F(INFO,
+              "Sensor: using differential SDK odometer (rt/odometer_state, scale=[%.3f, %.3f], "
+              "jump_gate=%.2fm)",
+              odom_scale_x_, odom_scale_y_, sdk_jump_gate_m_);
+    } else {
+        LOG_F(INFO, "Sensor: SDK odometer disabled; using open-loop OdometerProcessor");
     }
-#else
-    /* enable if you take the booster odometer as source
-    channel_subscriber_odo =
-            std::make_unique<booster::robot::ChannelSubscriber<booster_interface::msg::Odometer>>(
-                    booster::robot::b1::kTopicOdometerState,
-                    std::bind_front(&Sensor::odoHandler, this));
-    channel_subscriber_odo->InitChannel();
-     */
-#endif
 
     channel_subscriber_fall_down = std::make_unique<
             booster::robot::ChannelSubscriber<booster_interface::msg::FallDownState>>(

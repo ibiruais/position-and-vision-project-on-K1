@@ -48,7 +48,8 @@ void MTtracker::proceed(std::vector<TrackedObject> percepts, int64_t camTime, co
         }
 #endif
         point_2d abs_pos = LocalizationUtils::relToAbs(o.posRel, p);
-        float outside_field_margin = 0.42f;
+        const float outside_field_margin =
+                std::max(0.42f, SoccerField::getParameter().fieldBorder * 0.6f);
         return !within(abs_pos.x, -SoccerField::length() / 2.f - outside_field_margin,
                        SoccerField::length() / 2.f + outside_field_margin) ||
                !within(abs_pos.y, -SoccerField::width() / 2.f - outside_field_margin,

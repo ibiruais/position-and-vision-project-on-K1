@@ -39,6 +39,12 @@ public:
     static bool hasGoalBox() {
         return instance.hasGoalBox();
     }
+    static bool hasPenaltyArea() {
+        return instance.hasPenaltyArea();
+    }
+    static bool hasPenaltySpot() {
+        return instance.hasPenaltySpot();
+    }
 
     static point_2d refereePosition() {
         return instance.getRefereePosition();
@@ -102,8 +108,12 @@ public:
 
     static void set_instance(SoccerFieldInstance new_instance);
 
+    static int ownHalfSign();
+    static void setOwnHalfSign(int sign);
+
 private:
     SoccerField() = default;
 
     static SoccerFieldInstance instance;
+    static int own_half_sign;
 };

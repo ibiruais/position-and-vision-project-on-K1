@@ -1,6 +1,7 @@
 #include "impl.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -301,7 +302,7 @@ bool YoloV8DetectorTRT::PreProcess(const cv::Mat& img, std::vector<float>& facto
             int src_x = x * 2;
             int src_y = y * 2;
 
-            if (src_y >= CAMERA_WIDTH) {
+            if (src_y + 1 >= src_h || src_x + 1 >= src_w) {
                 int dst_idx = y * target_w + x;
                 r_plane[dst_idx] = 0;
                 g_plane[dst_idx] = 0;
@@ -312,15 +313,25 @@ bool YoloV8DetectorTRT::PreProcess(const cv::Mat& img, std::vector<float>& facto
                 const uchar* p3 = src_data + ((src_y + 1) * src_w + src_x) * 4;
                 const uchar* p4 = src_data + ((src_y + 1) * src_w + src_x + 1) * 4;
 
-                // BGR is the layout in the source image
+                // BGRA layout in source image; Ultralytics models expect RGB unless HYWK_DET_BGR=1.
                 float b_avg = ((p1[0] >> 2) + (p2[0] >> 2) + (p3[0] >> 2) + (p4[0] >> 2));
                 float g_avg = ((p1[1] >> 2) + (p2[1] >> 2) + (p3[1] >> 2) + (p4[1] >> 2));
                 float r_avg = ((p1[2] >> 2) + (p2[2] >> 2) + (p3[2] >> 2) + (p4[2] >> 2));
 
+                static const bool use_bgr = []() {
+                    const char* v = std::getenv("HYWK_DET_BGR");
+                    return v && std::atoi(v) != 0;
+                }();
                 int dst_idx = y * target_w + x;
-                r_plane[dst_idx] = b_avg * (1.f / 255.f);
-                g_plane[dst_idx] = g_avg * (1.f / 255.f);
-                b_plane[dst_idx] = r_avg * (1.f / 255.f);
+                if (use_bgr) {
+                    r_plane[dst_idx] = b_avg * (1.f / 255.f);
+                    g_plane[dst_idx] = g_avg * (1.f / 255.f);
+                    b_plane[dst_idx] = r_avg * (1.f / 255.f);
+                } else {
+                    r_plane[dst_idx] = r_avg * (1.f / 255.f);
+                    g_plane[dst_idx] = g_avg * (1.f / 255.f);
+                    b_plane[dst_idx] = b_avg * (1.f / 255.f);
+                }
             }
         }
     }
@@ -359,91 +370,54 @@ std::vector<booster_vision::DetectionRes> YoloV8DetectorTRT::PostProcess(
 
     float* data = (float*)outputs.data;
     for (int i = 0; i < rows; ++i) {
-        float* classes_scores = data + 4;
+        float* row = data + static_cast<size_t>(i) * dimensions;
+        float* classes_scores = row + 4;
 
         cv::Mat scores(1, class_num - 1, CV_32FC1, classes_scores + 1);
-        // std::cout << "scores: " << scores << std::endl;
         cv::Point class_id;
         double maxClassScore;
         int ball_id = 0;
-        double ballClassScore;
-
-        ballClassScore = classes_scores[0];
+        double ballClassScore = classes_scores[0];
 
         minMaxLoc(scores, 0, &maxClassScore, 0, &class_id);
 
-        if (maxClassScore > confidence_) {
+        auto decode_box = [&](double score, int cid) {
+            if (score <= confidence_)
+                return;
 #ifdef DROBOTICS_CAMERA
-            float x = data[0] - (640 - 544) / 2;
-            float y = data[1] + 48;
-            float w = data[2];
-            float h = data[3];
+            float x = row[0] - (640 - 544) / 2;
+            float y = row[1] + 48;
 #else
-            float x = data[0];
-            float y = data[1];
-            float w = data[2];
-            float h = data[3];
+            float x = row[0];
+            float y = row[1];
 #endif
+            float w = row[2];
+            float h = row[3];
 
             int left = int((x - 0.5 * w) * factors[0]);
             int top = int((y - 0.5 * h) * factors[1]);
-
             int width = int(w * factors[0]);
             int height = int(h * factors[1]);
 
             if (left < 0 || left > img_width_ - 1)
-                continue;
+                return;
             if (top < 0 || top > img_height_ - 1)
-                continue;
+                return;
 
             int right = std::min(img_width_ - 1, left + width);
             int bottom = std::min(img_height_ - 1, top + height);
             width = right - left;
             height = bottom - top;
             if (width < 3 || height < 3)
-                continue;
+                return;
 
             boxes.push_back(cv::Rect(left, top, width, height));
-            confidences.push_back(maxClassScore);
-            class_ids.push_back(class_id.x + 1);
-        }
-        if (ballClassScore > confidence_) {
-#ifdef DROBOTICS_CAMERA
-            float x = data[0] - (640 - 544) / 2;
-            float y = data[1] + 48;
-            float w = data[2];
-            float h = data[3];
-#else
-            float x = data[0];
-            float y = data[1];
-            float w = data[2];
-            float h = data[3];
-#endif
+            confidences.push_back(score);
+            class_ids.push_back(cid);
+        };
 
-            int left = int((x - 0.5 * w) * factors[0]);
-            int top = int((y - 0.5 * h) * factors[1]);
-
-            int width = int(w * factors[0]);
-            int height = int(h * factors[1]);
-
-            if (left < 0 || left > img_width_ - 1)
-                continue;
-            if (top < 0 || top > img_height_ - 1)
-                continue;
-
-            int right = std::min(img_width_ - 1, left + width);
-            int bottom = std::min(img_height_ - 1, top + height);
-            width = right - left;
-            height = bottom - top;
-            if (width < 3 || height < 3)
-                continue;
-
-            boxes.push_back(cv::Rect(left, top, width, height));
-            confidences.push_back(ballClassScore);
-            class_ids.push_back(ball_id);
-        }
-
-        data += dimensions;
+        decode_box(maxClassScore, class_id.x + 1);
+        decode_box(ballClassScore, ball_id);
     }
     std::vector<int> no_ball_nms_result;
     std::vector<int> ball_nms_result;

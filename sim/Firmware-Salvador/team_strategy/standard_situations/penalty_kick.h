@@ -22,40 +22,30 @@ private:
 
     static constexpr PlayerIdx goaly_idx = 0;
     const point_2d own_goal = point_2d(-SoccerField::length() / 2.f, 0);
-    const std::vector<std::vector<htwk::Position>> pos_def = {
-            {{-4.25f, 0.f, 0.f}, {-2.5f, 2.5f, M_PIf}},
-            {{-4.25f, 0.f, 0.f}, {-2.5f, 2.5f, M_PIf}, {-2.25f, -1.f, M_PIf}},
-            {{-4.25f, 0.f, 0.f}, {-2.5f, 2.5f, M_PIf}, {-2.25f, -1.f, M_PIf}, {-2.25f, 1.f, M_PIf}},
-            {{-4.25f, 0.f, 0.f},
-             {-2.5f, 2.5f, M_PIf},
-             {-2.25f, -1.f, M_PIf},
-             {-2.25f, 1.f, M_PIf},
-             {-2.5f, -2.5f, M_PIf}},
-            {{-4.25f, 0.f, 0.f},
-             {-2.5f, 2.5f, M_PIf},
-             {-2.25f, -1.f, M_PIf},
-             {-2.25f, 1.f, M_PIf},
-             {-2.5f, -2.5f, M_PIf},
-             {-2.5f, 2.5f, M_PIf}},
-            {{-4.25f, 0.f, 0.f},
-             {-2.5f, 2.5f, M_PIf},
-             {-2.25f, -1.f, M_PIf},
-             {-2.25f, 1.f, M_PIf},
-             {-2.5f, -2.5f, M_PIf},
-             {-2.5f, 2.5f, M_PIf},
-             {-1.f, 1.5f, M_PIf}},
-            {{-4.25f, 0.f, 0.f},
-             {-2.5f, 2.5f, M_PIf},
-             {-2.25f, -1.f, M_PIf},
-             {-2.25f, 1.f, M_PIf},
-             {-2.5f, -2.5f, M_PIf},
-             {-2.5f, 2.5f, M_PIf},
-             {-1.f, -1.5f, M_PIf},
-             {-1.f, 1.5f, M_PIf}}};
+    const std::vector<std::vector<htwk::Position>> pos_def = []() {
+        const float sx = SoccerField::length() / 9.f;
+        const float sy = SoccerField::width() / 6.f;
+        auto sc = [&](float x, float y, float a) { return htwk::Position{x * sx, y * sy, a}; };
+        return std::vector<std::vector<htwk::Position>>{
+                {sc(-4.25f, 0.f, 0.f), sc(-2.5f, 2.5f, M_PIf)},
+                {sc(-4.25f, 0.f, 0.f), sc(-2.5f, 2.5f, M_PIf), sc(-2.25f, -1.f, M_PIf)},
+                {sc(-4.25f, 0.f, 0.f), sc(-2.5f, 2.5f, M_PIf), sc(-2.25f, -1.f, M_PIf),
+                 sc(-2.25f, 1.f, M_PIf)},
+                {sc(-4.25f, 0.f, 0.f), sc(-2.5f, 2.5f, M_PIf), sc(-2.25f, -1.f, M_PIf),
+                 sc(-2.25f, 1.f, M_PIf), sc(-2.5f, -2.5f, M_PIf)},
+                {sc(-4.25f, 0.f, 0.f), sc(-2.5f, 2.5f, M_PIf), sc(-2.25f, -1.f, M_PIf),
+                 sc(-2.25f, 1.f, M_PIf), sc(-2.5f, -2.5f, M_PIf), sc(-2.5f, 2.5f, M_PIf)},
+                {sc(-4.25f, 0.f, 0.f), sc(-2.5f, 2.5f, M_PIf), sc(-2.25f, -1.f, M_PIf),
+                 sc(-2.25f, 1.f, M_PIf), sc(-2.5f, -2.5f, M_PIf), sc(-2.5f, 2.5f, M_PIf),
+                 sc(-1.f, 1.5f, M_PIf)},
+                {sc(-4.25f, 0.f, 0.f), sc(-2.5f, 2.5f, M_PIf), sc(-2.25f, -1.f, M_PIf),
+                 sc(-2.25f, 1.f, M_PIf), sc(-2.5f, -2.5f, M_PIf), sc(-2.5f, 2.5f, M_PIf),
+                 sc(-1.f, -1.5f, M_PIf), sc(-1.f, 1.5f, M_PIf)}};
+    }();
     const htwk::Position pos_atk_striker =
-            htwk::Position{4.5f - SoccerField::penaltyAreaWidth(), 0.f, 0.f};
-    const htwk::Position pos_atk_shadow =
-            htwk::Position{4.5f - SoccerField::penaltyAreaWidth() - 0.75f, 0.5f, 0.f};
+            htwk::Position{SoccerField::length() * 0.5f - SoccerField::penaltyAreaWidth(), 0.f, 0.f};
+    const htwk::Position pos_atk_shadow = htwk::Position{
+            SoccerField::length() * 0.5f - SoccerField::penaltyAreaWidth() - 0.75f, 0.5f, 0.f};
 
     const PlayerIdx player_idx;
     point_2d ball{0, 0};

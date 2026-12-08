@@ -73,30 +73,40 @@ float SoccerField::fieldWidth() {
 
 std::vector<point_2d> SoccerField::get_X() {
     std::vector<point_2d> ret;
-    ret.emplace_back(0, instance.circleDiameter() / 2);
-    ret.emplace_back(0, 0);
+    if (instance.circleDiameter() > 0.1f) {
+        ret.emplace_back(0, instance.circleDiameter() / 2);
+        ret.emplace_back(0, 0);
+    }
     return ret;
 }
 
 std::vector<point_2d> SoccerField::get_T() {
-    //ugly fix for the Panda Eye
+    // ugly fix for the Panda Eye
 
     std::vector<point_2d> ret;
     // std::vector<point_2d> ret = get_X();
-    ret.emplace_back(-instance.fieldLength() / 2, instance.penaltyAreaHeight() / 2);
-    ret.emplace_back(-instance.fieldLength() / 2, -instance.penaltyAreaHeight() / 2);
-    if (instance.hasGoalBox()) {
-        ret.emplace_back(-instance.fieldLength() / 2, instance.goalBoxHeight() / 2);
-        ret.emplace_back(-instance.fieldLength() / 2, -instance.goalBoxHeight() / 2);
+    if (instance.hasPenaltyArea() && instance.penaltyAreaWidth() > 0.001f &&
+        instance.penaltyAreaHeight() > 0.001f) {
+        ret.emplace_back(-instance.fieldLength() / 2, instance.penaltyAreaHeight() / 2);
+        ret.emplace_back(-instance.fieldLength() / 2, -instance.penaltyAreaHeight() / 2);
+        if (instance.hasGoalBox() && instance.goalBoxWidth() > 0.001f &&
+            instance.goalBoxHeight() > 0.001f) {
+            ret.emplace_back(-instance.fieldLength() / 2, instance.goalBoxHeight() / 2);
+            ret.emplace_back(-instance.fieldLength() / 2, -instance.goalBoxHeight() / 2);
+        }
     }
     ret.emplace_back(0, instance.fieldWidth() / 2);
 
-    if(instance.hasCornerCircles()){
-        ret.emplace_back(-instance.fieldLength() / 2, instance.fieldWidth() / 2 - instance.cornerCircleRadius());
-        ret.emplace_back(-instance.fieldLength() / 2 + instance.cornerCircleRadius(), instance.fieldWidth() / 2);
+    if (instance.hasCornerCircles()) {
+        ret.emplace_back(-instance.fieldLength() / 2,
+                         instance.fieldWidth() / 2 - instance.cornerCircleRadius());
+        ret.emplace_back(-instance.fieldLength() / 2 + instance.cornerCircleRadius(),
+                         instance.fieldWidth() / 2);
 
-        ret.emplace_back(-instance.fieldLength() / 2, -instance.fieldWidth() / 2 + instance.cornerCircleRadius());
-        ret.emplace_back(-instance.fieldLength() / 2 + instance.cornerCircleRadius(), -instance.fieldWidth() / 2);
+        ret.emplace_back(-instance.fieldLength() / 2,
+                         -instance.fieldWidth() / 2 + instance.cornerCircleRadius());
+        ret.emplace_back(-instance.fieldLength() / 2 + instance.cornerCircleRadius(),
+                         -instance.fieldWidth() / 2);
     }
     return ret;
 }
@@ -106,16 +116,20 @@ std::vector<point_2d> SoccerField::get_L() {
     ret.emplace_back(-instance.fieldLength() / 2, instance.fieldWidth() / 2);
     ret.emplace_back(-instance.fieldLength() / 2, -instance.fieldWidth() / 2);
 
-    ret.emplace_back(-instance.fieldLength() / 2 + instance.penaltyAreaWidth(),
-                     instance.penaltyAreaHeight() / 2);
-    ret.emplace_back(-instance.fieldLength() / 2 + instance.penaltyAreaWidth(),
-                     -instance.penaltyAreaHeight() / 2);
+    if (instance.hasPenaltyArea() && instance.penaltyAreaWidth() > 0.001f &&
+        instance.penaltyAreaHeight() > 0.001f) {
+        ret.emplace_back(-instance.fieldLength() / 2 + instance.penaltyAreaWidth(),
+                         instance.penaltyAreaHeight() / 2);
+        ret.emplace_back(-instance.fieldLength() / 2 + instance.penaltyAreaWidth(),
+                         -instance.penaltyAreaHeight() / 2);
 
-    if (instance.hasGoalBox()) {
-        ret.emplace_back(-instance.fieldLength() / 2 + instance.goalBoxWidth(),
-                         instance.goalBoxHeight() / 2);
-        ret.emplace_back(-instance.fieldLength() / 2 + instance.goalBoxWidth(),
-                         -instance.goalBoxHeight() / 2);
+        if (instance.hasGoalBox() && instance.goalBoxWidth() > 0.001f &&
+            instance.goalBoxHeight() > 0.001f) {
+            ret.emplace_back(-instance.fieldLength() / 2 + instance.goalBoxWidth(),
+                             instance.goalBoxHeight() / 2);
+            ret.emplace_back(-instance.fieldLength() / 2 + instance.goalBoxWidth(),
+                             -instance.goalBoxHeight() / 2);
+        }
     }
     return ret;
 }
@@ -124,4 +138,13 @@ void SoccerField::set_instance(SoccerFieldInstance new_instance) {
     instance = new_instance;
 }
 
+int SoccerField::ownHalfSign() {
+    return own_half_sign;
+}
+
+void SoccerField::setOwnHalfSign(int sign) {
+    own_half_sign = (sign > 0) ? 1 : -1;
+}
+
 SoccerFieldInstance SoccerField::instance = SoccerFieldInstance({}, 0);
+int SoccerField::own_half_sign = -1;

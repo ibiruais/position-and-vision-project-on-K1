@@ -223,16 +223,10 @@ void HTWKVision::proceed(const std::shared_ptr<Image> img) {
 
                     // Distance from origin (0,0,0) to plane ax+by+cz+d=0
                     distance = std::abs(d) / std::sqrt(a * a + b * b + c * c);
-#ifdef STUDIO_SIM_CAMERA
-                    // Keep depth RANSAC active down to ~56 deg head pitch instead of switching
-                    // to static standing kinematicGroundPlane around 37 deg.
                     const bool horizontal = std::isfinite(c) && std::fabs(c) >= 0.55f;
-#else
-                    const bool horizontal = std::isfinite(c) && std::fabs(c) >= 0.80f;
-#endif
                     const bool distance_ok = std::isfinite(distance) &&
-                                             distance > cam_height - 0.10f &&
-                                             distance < cam_height + 0.10f;
+                                             distance > cam_height - 0.12f &&
+                                             distance < cam_height + 0.12f;
 
                     if (horizontal && distance_ok) {
                         for (int y = 0; y < img->HEIGHT; y += 5) {
@@ -269,27 +263,12 @@ void HTWKVision::proceed(const std::shared_ptr<Image> img) {
                             CamUtils::planeToHorizontalRotation(img->cam_pose_ptr->plane);
                     plane_src = "ransac";
                 } else {
-#ifdef STUDIO_SIM_CAMERA
-                    // Never reuse a stale plane across head/body motion in simulation:
+                    // Never reuse a stale plane or leave plane empty across head/body motion:
                     // fall back to the exact horizontal ground plane from kinematics.
                     img->cam_pose_ptr->plane = CamUtils::kinematicGroundPlane(*img->cam_pose_ptr);
                     img->cam_pose_ptr->rotation =
                             CamUtils::planeToHorizontalRotation(img->cam_pose_ptr->plane);
                     plane_src = "kinematic";
-#else
-                    const bool head_still =
-                            std::fabs(img->cam_pose_ptr->head_angles.pitch - last_good_head_pitch) < 0.02f &&
-                            std::fabs(img->cam_pose_ptr->head_angles.yaw - last_good_head_yaw) < 0.02f;
-                    if (!last_good_plane.empty() && head_still &&
-                        time_us() - last_good_plane_time < 250'000) {
-                        img->cam_pose_ptr->plane = last_good_plane;
-                        img->cam_pose_ptr->rotation =
-                                CamUtils::planeToHorizontalRotation(img->cam_pose_ptr->plane);
-                        plane_src = "stale";
-                    } else {
-                        img->cam_pose_ptr->plane = {};
-                    }
-#endif
                 }
 
                 static const bool debug_plane = getenv("HYWK_DEBUG_PLANE") != nullptr;

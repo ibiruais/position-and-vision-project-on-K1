@@ -86,8 +86,9 @@ std::shared_ptr<Image> Realsense::get_image() {
 
     //get image
     rs2::frameset frames = pipeline.wait_for_frames(1000);
+    int64_t grab_wall_us = time_us();
 
-    int64_t grab_time = time_us() - start_time;
+    int64_t grab_time = grab_wall_us - start_time;
     grab_time_acc += grab_time;
 
     start_time = time_us();
@@ -135,7 +136,7 @@ std::shared_ptr<Image> Realsense::get_image() {
         return nullptr;
     }
 
-    image->timestamp_us = start_time;
+    image->timestamp_us = grab_wall_us;
     image->timestamp_camera = color_frame.get_timestamp() * 1'000;
 
     //set color image bgr
