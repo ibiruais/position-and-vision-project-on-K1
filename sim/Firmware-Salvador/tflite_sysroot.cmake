@@ -35,38 +35,9 @@ if(NOT TARGET ruy)
   if(EXISTS "${CMAKE_PREFIX_PATH}/lib/libruy.a")
     target_link_libraries(ruy INTERFACE ${CMAKE_PREFIX_PATH}/lib/libruy.a)
   else()
-    target_link_libraries(ruy INTERFACE
-      -Wl,--start-group
-      ${CMAKE_PREFIX_PATH}/lib/libruy_allocator.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_apply_multiplier.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_block_map.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_blocking_counter.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_context.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_context_get_ctx.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_cpuinfo.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_ctx.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_denormal.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_frontend.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_have_built_path_for_avx.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_have_built_path_for_avx2_fma.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_have_built_path_for_avx512.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_kernel_arm.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_kernel_avx.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_kernel_avx2_fma.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_kernel_avx512.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_pack_arm.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_pack_avx.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_pack_avx2_fma.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_pack_avx512.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_prepacked_cache.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_prepare_packed_matrices.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_system_aligned_alloc.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_thread_pool.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_trmul.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_tune.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_wait.a
-      ${CMAKE_PREFIX_PATH}/lib/libruy_profiler_instrumentation.a
-      -Wl,--end-group
-    )
+    file(GLOB _ruy_libs "${CMAKE_PREFIX_PATH}/lib/libruy*.a")
+    if(_ruy_libs)
+      target_link_libraries(ruy INTERFACE -Wl,--start-group ${_ruy_libs} -Wl,--end-group)
+    endif()
   endif()
 endif()

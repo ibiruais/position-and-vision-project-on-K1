@@ -55,13 +55,17 @@ else()
     message(FATAL_ERROR "Unknown camera model: '${CAMERA_MODEL}'. Use 'zed2', 'realsense', 'booster_camera' or 'studio_sim'.")
 endif()
 
-if(SIMULATION_MODE)
-set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/sim_toolchains.cmake CACHE STRING "")
-  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+  if(SIMULATION_MODE)
+    set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/sim_toolchains.cmake CACHE STRING "")
+    set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  else()
+    # Set toolchain file before project definition
+    # This must be done before the project command
+    set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/toolchains.cmake CACHE STRING "")
+    set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+  endif()
 else()
-  # Set toolchain file before project definition
-  # This must be done before the project command
-  set(CMAKE_TOOLCHAIN_FILE ${CMAKE_CURRENT_SOURCE_DIR}/toolchains.cmake CACHE STRING "")
   set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 endif()
 
