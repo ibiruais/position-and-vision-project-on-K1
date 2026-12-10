@@ -35,6 +35,8 @@ if ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
 fi
 
 docker run --rm \
+  -u "$(id -u):$(id -g)" \
+  -e HOME=/tmp \
   -v "${REPO_ROOT}:/workspace" \
   -w /workspace/sim/Firmware-Salvador \
   "${IMAGE}" \
@@ -50,6 +52,25 @@ docker run --rm \
       -DCMAKE_INSTALL_PREFIX='/workspace/sim/Firmware-Salvador/${BUILD_DIR}/install'
     cmake --build '${BUILD_DIR}' -j'${JOBS}'
     cmake --install '${BUILD_DIR}'
+    LIB_DIR='${BUILD_DIR}/install/lib'
+    mkdir -p \"\${LIB_DIR}\"
+    # Ensure SONAME symlinks exist for Booster SDK FastDDS libs
+    if [ -f \"\${LIB_DIR}/libfastcdr.so\" ]; then
+      ln -sfn libfastcdr.so \"\${LIB_DIR}/libfastcdr.so.2\"
+    fi
+    if [ -f \"\${LIB_DIR}/libfastrtps.so\" ]; then
+      ln -sfn libfastrtps.so \"\${LIB_DIR}/libfastrtps.so.2.13\"
+    fi
+    # Stage Boost 1.89 runtime libs from ARM64 sysroot for \$ORIGIN/../lib RPATH
+    for b in program_options filesystem serialization wserialization system thread atomic chrono container date_time; do
+      if ls /l4t/targetfs/usr/lib/libboost_\${b}.so* >/dev/null 2>&1; then
+        cp -a /l4t/targetfs/usr/lib/libboost_\${b}.so* \"\${LIB_DIR}/\"
+      fi
+    done
+    # Stage librealsense2 when building with realsense camera
+    if [ '${CAMERA_MODEL}' = 'realsense' ] && ls /l4t/targetfs/usr/lib/librealsense2.so* >/dev/null 2>&1; then
+      cp -a /l4t/targetfs/usr/lib/librealsense2.so* \"\${LIB_DIR}/\"
+    fi
     if [ -f '${BUILD_DIR}/install/bin/fw_salvador' ]; then
       file '${BUILD_DIR}/install/bin/fw_salvador'
     elif [ -f '${BUILD_DIR}/fw_salvador' ]; then

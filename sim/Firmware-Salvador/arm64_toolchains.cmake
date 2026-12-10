@@ -79,8 +79,8 @@ link_directories(
 set(_rpath_link_dirs
     "${TARGET_FS}/usr/lib:${TARGET_FS}/usr/lib/aarch64-linux-gnu:${TARGET_FS}/usr/lib/aarch64-linux-gnu/nvidia:/usr/lib/aarch64-linux-gnu:/usr/local/cuda-12.6/targets/aarch64-linux/lib:/usr/local/cuda-12.6/targets/aarch64-linux/lib/stubs"
 )
-set(CMAKE_EXE_LINKER_FLAGS_INIT "-Wl,-rpath-link,${_rpath_link_dirs} -Wl,--allow-shlib-undefined")
-set(CMAKE_SHARED_LINKER_FLAGS_INIT "-Wl,-rpath-link,${_rpath_link_dirs} -Wl,--allow-shlib-undefined")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-Wl,--no-as-needed -Wl,-rpath-link,${_rpath_link_dirs} -Wl,--allow-shlib-undefined")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "-Wl,--no-as-needed -Wl,-rpath-link,${_rpath_link_dirs} -Wl,--allow-shlib-undefined")
 
 # RPATH handling on the K1 robot: look next to binary in ../lib and system dirs.
 set(CMAKE_SKIP_BUILD_RPATH TRUE CACHE BOOL "Skip RPATH for build tree" FORCE)
